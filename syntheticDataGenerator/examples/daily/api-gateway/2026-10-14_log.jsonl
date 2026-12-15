@@ -1,0 +1,3 @@
+{"timestamp":"2026-10-14T02:05:28.204+05:30","level":"INFO","service":"api-gateway","trace_id":"e0000000000014","message":"Accepted checkout request","fields":{"event":"checkout_started","payment_id":"pay-e0000000000014"}}
+{"timestamp":"2026-10-14T02:05:37.904+05:30","level":"ERROR","service":"api-gateway","trace_id":"e0000000000014","message":"Checkout response timed out","fields":{"event":"upstream_timeout","status":504,"payment_id":"pay-e0000000000014"}}
+{"timestamp":"2026-10-14T14:30:00.020+05:30","level":"INFO","service":"api-gateway","trace_id":"e00000000003e8","message":"Accepted merchant checkout request","fields":{"event":"checkout_started","payment_id":"pay-e00000000003e8"}}

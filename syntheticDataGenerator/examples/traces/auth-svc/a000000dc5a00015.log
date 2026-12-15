@@ -1,0 +1,1 @@
+2026-10-13T00:01:26.872+05:30 INFO auth-svc trace=a000000dc5a00015 msg="Merchant credential verified" payment_id=PAY-000000dc5a-00015 local_work_ms=8 credential_kind=merchant_api_key event=credential_verified

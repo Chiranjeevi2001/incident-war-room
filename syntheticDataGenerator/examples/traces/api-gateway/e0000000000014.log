@@ -1,0 +1,2 @@
+2026-10-14T02:05:28.204+05:30 INFO api-gateway trace=e0000000000014 msg="Accepted checkout request" event=checkout_started payment_id=pay-e0000000000014
+2026-10-14T02:05:37.904+05:30 ERROR api-gateway trace=e0000000000014 msg="Checkout response timed out" event=upstream_timeout status=504 payment_id=pay-e0000000000014

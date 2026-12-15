@@ -1,0 +1,1 @@
+{"timestamp":"2026-10-14T14:30:00.130+05:30","level":"ERROR","service":"db-proxy","trace_id":"e00000000003e8","message":"Write rejected while primary is unavailable","fields":{"event":"write_rejected","cluster":"ledger-db","payment_id":"pay-e00000000003e8"}}

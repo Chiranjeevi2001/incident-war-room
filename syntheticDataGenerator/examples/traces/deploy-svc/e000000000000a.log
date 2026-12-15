@@ -1,0 +1,1 @@
+2026-10-14T01:58:04.000+05:30 INFO deploy-svc trace=e000000000000a msg="Applied fraud scoring database pool configuration" event=config_applied target=fraud-svc setting=db_pool_max previous=50 current=5

@@ -1,0 +1,1 @@
+{"timestamp":"2026-10-13T00:01:27.112+05:30","level":"INFO","service":"notification-svc","trace_id":"a000000dc5a00015","message":"Payment receipt delivered","fields":{"payment_id":"PAY-000000dc5a-00015","local_work_ms":10,"channel":"email","event":"receipt_sent"}}

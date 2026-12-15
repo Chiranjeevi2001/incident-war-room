@@ -1,0 +1,2 @@
+2026-10-14T02:05:28.284+05:30 INFO payments-svc trace=e0000000000014 msg="Requested fraud score" event=score_requested target=fraud-svc payment_id=pay-e0000000000014
+2026-10-14T02:05:34.877+05:30 WARN payments-svc trace=e0000000000014 msg="fraud score timeout, retrying" event=fraud_score_timeout timeout_ms=3000 attempt=2 payment_id=pay-e0000000000014

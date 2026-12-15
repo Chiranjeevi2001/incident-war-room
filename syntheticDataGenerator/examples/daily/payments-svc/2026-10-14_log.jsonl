@@ -1,0 +1,5 @@
+{"timestamp":"2026-10-14T02:05:28.284+05:30","level":"INFO","service":"payments-svc","trace_id":"e0000000000014","message":"Requested fraud score","fields":{"event":"score_requested","target":"fraud-svc","payment_id":"pay-e0000000000014"}}
+{"timestamp":"2026-10-14T02:05:34.877+05:30","level":"WARN","service":"payments-svc","trace_id":"e0000000000014","message":"fraud score timeout, retrying","fields":{"event":"fraud_score_timeout","timeout_ms":3000,"attempt":2,"payment_id":"pay-e0000000000014"}}
+{"timestamp":"2026-10-14T14:30:00.040+05:30","level":"INFO","service":"payments-svc","trace_id":"e00000000003e8","message":"Payment created","fields":{"event":"payment_created","payment_id":"pay-e00000000003e8"}}
+{"timestamp":"2026-10-14T14:30:00.080+05:30","level":"INFO","service":"payments-svc","trace_id":"e00000000003e8","message":"Authorized payment","fields":{"event":"authorized","payment_id":"pay-e00000000003e8"}}
+{"timestamp":"2026-10-14T14:30:00.100+05:30","level":"INFO","service":"payments-svc","trace_id":"e00000000003e8","message":"Submitted authorized payment for posting","fields":{"event":"ledger_write_requested","payment_id":"pay-e00000000003e8"}}
