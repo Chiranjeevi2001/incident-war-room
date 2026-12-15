@@ -1,0 +1,11 @@
+# Investigator configuration
+
+Copy `.env.example` to a private environment file and fill in values locally. Never commit credentials or paste them into chat. The OCI SDK profile and private key remain outside this repository. Confirm the managed agent endpoint is usable from your compartment and region, the identity can call OCI ApplyGuardrails and the query embedding model, and the Oracle read-only account can access the READY views. Provision a separate checkpoint schema with table-creation privileges and confirm Oracle database version and wallet configuration. Provide the READY dataset ID and teammate implementations of `ProcessingPort` for reranking and trace/timeline expansion.
+
+Configure five OCI Generative AI Agents endpoints using the role-specific endpoint ID variables in `.env.example`. All five currently use `PAYLOOM_AGENT_REGION`. Each endpoint must support stateless `chat` calls with role instructions and structured JSON responses. Models are selected in the OCI agent configuration. Confirm model availability and endpoint access with the OCI administrator. The guardrails operation is separate from the agent endpoints and requires OCI identity and compartment access.
+
+The read-only identity needs access to the four `PLP1_R_*` views and read access to `PLP1_DATASETS` for READY status and coverage configuration. `AsyncOracleSaver.setup()` creates and migrates checkpoint tables in the checkpoint schema. Keep its context open while the application handles requests.
+
+The application must construct an `AccessPolicy` from its trusted authenticated identity and maintain the mapping of incident IDs to returned thread IDs. Bind each investigation to the authenticated `owner_id`; the supplied implementation restricts resume to that same principal. The application is responsible for exposing and persisting responses and for coordinating separate runbook owner review. Configure `ProcessingPort` with the teammate-provided rank and timeline functions before integration testing.
+
+No live OCI tests have been performed. After configuration is supplied, check that the OCI Agent endpoint emits the expected JSON and that ApplyGuardrails and query embeddings are available in the selected regions. Check the application runtime's SQL and Oracle saver permissions against the target database version.

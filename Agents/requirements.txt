@@ -1,0 +1,5 @@
+langgraph
+langgraph-oracledb
+pydantic>=2
+oci>=2.194.0
+oracledb
