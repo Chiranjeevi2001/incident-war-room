@@ -1,7 +1,7 @@
 # Retrieval-augmented generation
 
-The planned index will group redacted records into two-minute windows per service and preserve source line references. At query time, selected services supply candidates for a shared ranking. The timeline and the eventual answer must retain the source citations.
+The ingestion pilot loads a six-service incident window into Oracle 26ai. Each embedded chunk links to its original events and each event has an object key and one-based source line for citation. Retrieval and timeline consumers can read the published dataset through four views. [Ingestion setup, schema and checks](ingestion/pilot/README.md)
 
-## Retrieval examples
+## Retrieve a payment trace
 
-Use the daily sample to follow one payment and the separate evaluation key to check whether the expected evidence was found. [Sample daily files](../syntheticDataGenerator/examples/daily) · [Evaluation key](../syntheticDataGenerator/evaluation/answer_key.json)
+Use a dataset ID and a trace ID to follow one request in the database. For an offline example, use the sample daily files and compare the events to the generator’s answer key. [Trace SQL](ingestion/pilot/trace.sql) · [Sample daily files](../syntheticDataGenerator/examples/daily) · [Evaluation key](../syntheticDataGenerator/evaluation/answer_key.json)
