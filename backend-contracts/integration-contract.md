@@ -1,7 +1,7 @@
 fjjckugbuifthcvkfkrhiivk
 # Integration, security and acceptance contract
 
-**Status: proposal for team agreement.** V1 is the backend and investigator interface; this document does not prescribe frontend implementation. No cloud resources are created by this contract.
+**Status: retrieval/timeline component implemented; HTTP, graph and review integration remain proposals.** V1 is the backend and investigator interface; this document does not prescribe frontend implementation. No cloud resources are created by this contract.
 
 ## Team handoffs
 
@@ -68,7 +68,7 @@ Use the existing generator's evaluation key to assess planted incidents **outsid
 1. Finalize auth mechanism, roles, dataset access and resource-existence disclosure policy.
 2. Determine how API chooses/pins a READY dataset and how import coverage is represented for multiple dates and services.
 3. Agree exact JSON schema and versioning for public HTTP errors, event payloads, pagination and request limits.
-4. Choose query embedding configuration, distance metric, Oracle SQL retrieval and rerank availability/fallback; do not present mock relevance as measured.
+4. Integrate the implemented Embed 4 query vectors, scoped cosine/exact-code RRF search, Rerank 4 Fast combined top 30 and Gemini 2.5 Flash assessment. Keep weights and source validation deterministic. Failed dependencies remain explicit; do not present mock relevance as measured.
 5. Define approved runbook storage, owner identity, versions, procedures and publish semantics; current catalog has no such fields.
 6. Select and test the Oracle checkpointer and schema permissions; validate target 23ai/26ai compatibility and durable review pause/resume.
 7. Agree server-side search/retry/review limits and retention for reports, checkpoints and idempotency keys.

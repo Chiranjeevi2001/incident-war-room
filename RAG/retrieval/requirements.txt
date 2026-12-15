@@ -1,0 +1,4 @@
+oci==2.194.0
+oracledb==3.4.1
+pydantic==2.12.3
+python-dotenv==1.0.1

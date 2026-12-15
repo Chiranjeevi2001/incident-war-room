@@ -1,6 +1,6 @@
 # Investigation graph and component contracts
 
-**Proposed V1 architecture; graph and agents are not implemented.** One retriever node per search. No planner-worker fan-out, no `operator.add` reducer for candidates. Individual nodes update only the state keys they own.
+**The evidence retrieval component is implemented; graph and agent orchestration remain proposed.** One retriever node per search. No planner-worker fan-out, no `operator.add` reducer for candidates. Individual nodes update only the state keys they own.
 
 ## Graph flow
 
@@ -9,8 +9,9 @@ flowchart LR
     IN[Input and access] --> C[Commander and clarification]
     C --> P[Retrieval plan]
     P --> R[Scoped retrieval]
-    R --> RR[Deduplicate and rerank]
-    RR --> T[Timeline and trace expansion]
+    R --> RR[Group and OCI top 30]
+    RR --> L[Gemini lead assessment / up to 12 groups]
+    L --> T[Exact timeline and trace expansion]
     T --> A[RCA analyst]
     A --> S[Skeptic]
     S -- "weak, retry allowed" --> C
@@ -38,11 +39,12 @@ The following is the logical shared-state schema. This is a contract, not execut
 | `timezone`, `service_hint`, `environment` | string or null | User context, validated against policy and allowed service catalog. |
 | `access_allowed`, `access_reason` | boolean/null, string/null | Decision summary; trusted authorization remains outside model-controlled state. |
 | `clarification_question`, `clarification_response` | string/null | Human clarification, validated as untrusted input. |
-| `retrieval_plan` | RetrievalPlan/null | `window {start,end}`, `services[]`, `search_query`, `reason`. No worker tasks. |
+| `retrieval_plan` | RetrievalPlan/null | `window {start,end}`, `affected_services[]`, `services[]`, `search_query`, `reason`. Map these fields plus the original question and dataset into `RetrievalRequest`. No worker tasks. |
 | `investigation_round` | integer | 0 initial search; 1 and 2 are deeper searches under the proposed policy. |
 | `max_investigation_rounds`, `max_window_minutes` | integer | Informational copy of server policy; never accept a client/model increase. |
 | `candidates` | RetrievedChunk[] | Current retrieval results; replace on every search. |
-| `ranked_chunks` | RetrievedChunk[] | Current deduplicated/reranked results; replace after each run. |
+| `evidence_selection` | EvidenceSelection/null | Current combined top-30 shortlist, up to 12 selected groups, nullable lead, signal grades, unknowns, coverage, follow-up suggestion and timings. Replaces the earlier `ranked_chunks` contract. |
+| `prior_evidence` | EvidenceSelection/null | Explicit prior selection for a budgeted follow-up; the adapter re-reads and authorizes its source IDs within the active window. |
 | `timeline` | EventEvidence[] | Exact authorized events; preserve original structured fields and source citations. |
 | `hypotheses` | Hypothesis[] | Cited claims with supporting/contradicting event IDs and unknowns. |
 | `skeptic_review` | SkepticReview/null | Verdict, reason, missing evidence and targeted next search. |
@@ -65,9 +67,8 @@ The following is the logical shared-state schema. This is a contract, not execut
 | Input/access guard | Request and trusted principal | Allowed/denied; refuse before retrieval. |
 | Commander | Question, scope, service map, prior evidence gaps, trusted limits | Clarification or bounded retrieval plan. Initial ±15 minutes is proposed, not guaranteed. |
 | Clarification | Clarification question | Validated response; resume the same thread and recheck access. |
-| Retrieval | Authorized `retrieval_plan`, `dataset_id` | Replace `candidates`, return coverage/truncation; no match is not an error. |
-| Rerank | Candidates and question | Replace `ranked_chunks`; group exact copies without destroying provenance. |
-| Timeline | Ranked chunks, allowed scope | Exact `timeline` events including original `fields`, ordered and deduped by `(dataset_id,event_id)`. |
+| Grouped retrieval | Authorized `RetrievalRequest`, optional prior selection | `retrieve_evidence` runs scoped window search, exact grouping, OCI top 30 and validated lead assessment; replace `evidence_selection`. A lead is a suggestion for the Analyst, not a confirmed RCA. |
+| Timeline | EvidenceSelection, trusted context | `build_timeline` returns all selected originals and authorized WARN/ERROR trace siblings, including original `fields`, ordered and deduped by `(dataset_id,event_id)`. |
 | RCA | Timeline and question | Hypotheses; no invented evidence IDs. |
 | Citation validator | Hypotheses and authorized evidence store | Reject unresolved/unauthorized citations before a hypothesis is used or output. ID existence alone does not establish semantic support. |
 | Skeptic | Hypotheses, timeline | Supported / targeted follow-up / insufficient evidence; explain gaps and alternatives. |
@@ -79,11 +80,11 @@ The following is the logical shared-state schema. This is a contract, not execut
 
 ## Limits and error handling
 
-- Proposed defaults: initial ±15 minutes, at most 2 deeper-search rounds, at most 360 minutes in a query window, 60 timeline events and 2 runbook revisions. These are policy choices, not generator guarantees. Check on every new plan and trace expansion.
+- Proposed defaults: initial ±15 minutes, at most 2 deeper-search rounds, at most 360 minutes in a query window, 15 source windows per service, 30 shortlisted groups, 12 selected groups and 2 runbook revisions. The exact timeline has no fixed event cap. These are policy choices, not generator guarantees. Check on every new plan and trace expansion.
 - Derive trusted max limits, authorized services and permissible time range on the backend. Neither a state field nor model output grants authority.
 - Validate Pydantic objects at API and node boundaries and check merged state before sensitive operations. No naive datetimes; normalize to UTC for arithmetic. Confirm how the installed LangGraph version validates graph state and partial updates; do not assume Pydantic rejects invalid writes at the exact point they occur.
 - For `investigate_further`, only route back if `investigation_round < policy_max_deeper_rounds`; increment once when starting the next search. Once exhausted, use inconclusive path, not a guessed cause.
-- On retry, replace `candidates`/`ranked_chunks`; if the product wants cumulative evidence, explicitly retain/dedupe previously validated event IDs in a separate history structure. Do not accidentally keep stale hypotheses as current.
+- On retry, replace current `candidates`/`evidence_selection`. Pass the previous selection explicitly as `prior_evidence`; the adapter re-resolves and deduplicates its source events in the pinned dataset and active authorized window. Do not accidentally keep stale hypotheses as current.
 - Retrieval and model failures are `failed` or a clearly described degraded outcome, not `insufficient_evidence`. Do not label an unsearched or unauthorized time period healthy.
 - Validate every cited ID against authorized source records, then run semantic support checks. No model prompt or OCI guardrail replaces deterministic limits and access checks.
 
