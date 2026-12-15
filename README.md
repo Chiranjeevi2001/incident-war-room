@@ -25,12 +25,16 @@ A full run generates 300,000–500,000 records across eight services over 48 sim
 
 For daily uploads, run `python3 -m payloom publish-day` from the component directory. It writes eight objects to `synthetic/payloom/<service>/YYYY-MM-DD_log.jsonl` and verifies their checksums. Use `--dry-run` to preview the same keys and checksums offline. The generator guide includes environment setup, backfills and the 09:00 IST cron entry. [Generator commands and OCI setup](syntheticDataGenerator/README.md) · [CLI entry point](syntheticDataGenerator/payloom/__main__.py) · [Blank environment template](syntheticDataGenerator/.env.example)
 
+## Ingest incident logs into Oracle 26ai
+
+The INC-001 importer reads six service partitions, filters the 01:45–02:15 IST window and stores the original events, source-line references and embedded chunks in Oracle. The ingestion guide covers credentials via environment variables, local setup, reruns and verification. [Run the ingestion pilot](RAG/ingestion/pilot/README.md)
+
 ## Project modules
 
 | Module | Contents in this release |
 | --- | --- |
 | [syntheticDataGenerator](syntheticDataGenerator/README.md) | Working producer, OCI publisher, trace lookup, service catalog, evaluation data, sample logs and tests |
-| [RAG](RAG/README.md) | Guide to the planned indexing and retrieval work |
+| [RAG](RAG/README.md) | Oracle ingestion pilot, embedded log chunks and read-only evidence views |
 | [Agents](Agents/README.md) | Investigation roles and evidence handoffs |
 | [Tools](Tools/README.md) | Evidence lookup and correlation operations |
 | [Integrations](Integrations/README.md) | Provider adapters and the location of the working producer-side OCI integration |
@@ -39,7 +43,7 @@ For daily uploads, run `python3 -m payloom publish-day` from the component direc
 | [UI](UI/README.md) | On-call conversation and citation display |
 | [Telemetry](Telemetry/README.md) | Retrieval, generation and end-to-end timing definitions |
 
-These eight investigation directories contain guides for later phases. The only executable module in this release is the generator.
+The generator and Oracle ingestion pilot are executable. The other module guides describe the investigation workflow.
 
 ## Run the generator tests
 
