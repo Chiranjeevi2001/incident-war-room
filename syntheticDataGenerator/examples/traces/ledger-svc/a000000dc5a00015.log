@@ -1,0 +1,1 @@
+2026-10-13T00:01:27.032+05:30 INFO ledger-svc trace=a000000dc5a00015 msg="Payment entry committed to ledger" payment_id=PAY-000000dc5a-00015 local_work_ms=22 event=write_committed

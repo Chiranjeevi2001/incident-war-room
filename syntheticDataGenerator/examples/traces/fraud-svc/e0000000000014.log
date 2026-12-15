@@ -1,0 +1,1 @@
+2026-10-14T02:05:31.204+05:30 ERROR fraud-svc trace=e0000000000014 msg="connection pool exhausted" event=pool_exhausted pool_max=5 waited_ms=2900 payment_id=pay-e0000000000014

@@ -1,0 +1,1 @@
+2026-10-14T14:30:00.130+05:30 ERROR db-proxy trace=e00000000003e8 msg="Write rejected while primary is unavailable" event=write_rejected cluster=ledger-db payment_id=pay-e00000000003e8

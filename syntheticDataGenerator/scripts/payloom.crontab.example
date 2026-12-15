@@ -1,0 +1,5 @@
+# Copy this entry into crontab -e, replacing the path with your checkout.
+# 09:00 India time on a host whose cron scheduler uses Asia/Kolkata.
+# On a UTC cron host, use 30 3 * * * instead. A Mac must be awake at run time.
+# Replace any prior PayLoom daily entry. The wrapper loads .env.local and logs each run.
+0 9 * * * "/absolute/path/to/incident-war-room/syntheticDataGenerator/scripts/run-daily.sh"

@@ -1,0 +1,2 @@
+{"timestamp":"2026-10-14T02:05:31.204+05:30","level":"ERROR","service":"fraud-svc","trace_id":"e0000000000014","message":"connection pool exhausted","fields":{"event":"pool_exhausted","pool_max":5,"waited_ms":2900,"payment_id":"pay-e0000000000014"}}
+{"timestamp":"2026-10-14T14:30:00.060+05:30","level":"INFO","service":"fraud-svc","trace_id":"e00000000003e8","message":"Fraud score returned","fields":{"event":"risk_scored","risk_score":14,"risk_decision":"allow","payment_id":"pay-e00000000003e8"}}

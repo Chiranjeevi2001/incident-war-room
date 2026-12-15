@@ -1,0 +1,1 @@
+2026-10-14T14:30:00.060+05:30 INFO fraud-svc trace=e00000000003e8 msg="Fraud score returned" event=risk_scored risk_score=14 risk_decision=allow payment_id=pay-e00000000003e8

@@ -1,0 +1,3 @@
+2026-10-14T14:30:00.040+05:30 INFO payments-svc trace=e00000000003e8 msg="Payment created" event=payment_created payment_id=pay-e00000000003e8
+2026-10-14T14:30:00.080+05:30 INFO payments-svc trace=e00000000003e8 msg="Authorized payment" event=authorized payment_id=pay-e00000000003e8
+2026-10-14T14:30:00.100+05:30 INFO payments-svc trace=e00000000003e8 msg="Submitted authorized payment for posting" event=ledger_write_requested payment_id=pay-e00000000003e8

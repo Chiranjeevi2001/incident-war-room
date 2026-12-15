@@ -1,0 +1,7 @@
+[
+  {"id": "RB-03", "title": "Restart service pods", "risk": "medium", "applies_to": ["*"]},
+  {"id": "RB-07", "title": "Roll back last config change", "risk": "low", "applies_to": ["*"]},
+  {"id": "RB-09", "title": "Renew and reload TLS certificate", "risk": "low", "applies_to": ["auth-svc", "api-gateway"]},
+  {"id": "RB-12", "title": "Scale out service replicas", "risk": "low", "applies_to": ["payments-svc", "fraud-svc"]},
+  {"id": "RB-15", "title": "Re-run failed ledger writes", "risk": "high", "applies_to": ["ledger-svc"]}
+]

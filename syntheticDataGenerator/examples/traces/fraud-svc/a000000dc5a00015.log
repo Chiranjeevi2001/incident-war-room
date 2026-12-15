@@ -1,0 +1,1 @@
+2026-10-13T00:01:26.952+05:30 INFO fraud-svc trace=a000000dc5a00015 msg="Fraud score returned" payment_id=PAY-000000dc5a-00015 local_work_ms=5 risk_score=28 risk_decision=allow event=risk_scored

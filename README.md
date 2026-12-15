@@ -1,0 +1,51 @@
+# PayLoom Incident War Room
+
+PayLoom generates logs for a payment platform with eight services. Each dataset includes incidents with known causes so investigators can follow a payment across services and check their conclusions against the original events.
+
+The generator can generate a local corpus, stream events for a local consumer, look up a trace, or publish redacted daily partitions directly to a private OCI Object Storage bucket.
+
+## Try a payment trace
+
+Use Python 3.10 or newer. From the repository root:
+
+```sh
+python3 -m syntheticDataGenerator trace syntheticDataGenerator/examples/daily e0000000000014
+```
+
+This checked-in example includes five observations across the gateway, payments and fraud services. Each observation has a service, timestamp and source line. Follow the fraud pool exhaustion through the payment retry to the gateway’s HTTP 504.
+
+## Generate and publish logs
+
+```sh
+cd syntheticDataGenerator
+python3 -m payloom generate --run-id local-demo --lines 10000
+```
+
+A full run generates 300,000–500,000 records across eight services over 48 simulated hours. Local two-day runs use `synthetic/payloom/<run-id>/<service>/YYYY-MM-DD_log.jsonl`. The generator plants four incidents, retains shared payment trace IDs and redacts synthetic credential and customer fields during serialization.
+
+For daily uploads, run `python3 -m payloom publish-day` from the component directory. It writes eight objects to `synthetic/payloom/<service>/YYYY-MM-DD_log.jsonl` and verifies their checksums. Use `--dry-run` to preview the same keys and checksums offline. The generator guide includes environment setup, backfills and the 09:00 IST cron entry. [Generator commands and OCI setup](syntheticDataGenerator/README.md) · [CLI entry point](syntheticDataGenerator/payloom/__main__.py) · [Blank environment template](syntheticDataGenerator/.env.example)
+
+## Project modules
+
+| Module | Contents in this release |
+| --- | --- |
+| [syntheticDataGenerator](syntheticDataGenerator/README.md) | Working producer, OCI publisher, trace lookup, service catalog, evaluation data, sample logs and tests |
+| [RAG](RAG/README.md) | Guide to the planned indexing and retrieval work |
+| [Agents](Agents/README.md) | Investigation roles and evidence handoffs |
+| [Tools](Tools/README.md) | Evidence lookup and correlation operations |
+| [Integrations](Integrations/README.md) | Provider adapters and the location of the working producer-side OCI integration |
+| [Application](Application/README.md) | Investigation lifecycle and review state |
+| [API](API/README.md) | Request, progress and result boundaries |
+| [UI](UI/README.md) | On-call conversation and citation display |
+| [Telemetry](Telemetry/README.md) | Retrieval, generation and end-to-end timing definitions |
+
+These eight investigation directories contain guides for later phases. The only executable module in this release is the generator.
+
+## Run the generator tests
+
+```sh
+cd syntheticDataGenerator
+PAYLOOM_FULL_TEST=1 python3 -m unittest discover -v
+```
+
+The suite checks the line budget, service and level mix, incident chains, trace joins and redaction. OCI tests use a simulated client to exercise uploads, integrity checks and interrupted-run recovery.

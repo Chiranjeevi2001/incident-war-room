@@ -1,0 +1,13 @@
+{
+  "company": "PayLoom",
+  "services": {
+    "api-gateway": {"role": "Receive every merchant request and report its HTTP outcome", "calls": ["auth-svc", "payments-svc"]},
+    "auth-svc": {"role": "Check merchant API keys and user sessions", "calls": []},
+    "payments-svc": {"role": "Create, authorize and complete payments", "calls": ["fraud-svc", "ledger-svc", "notification-svc"]},
+    "fraud-svc": {"role": "Score each payment for fraud risk before approval", "calls": ["db-proxy"]},
+    "ledger-svc": {"role": "Record money movement in the accounting ledger", "calls": ["db-proxy"]},
+    "notification-svc": {"role": "Send payment receipts by SMS and email", "calls": []},
+    "deploy-svc": {"role": "Record deployments and configuration changes", "calls": []},
+    "db-proxy": {"role": "Manage connections and forward writes to the main database", "calls": []}
+  }
+}

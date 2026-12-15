@@ -1,0 +1,1 @@
+{"timestamp":"2026-10-13T00:01:26.952+05:30","level":"INFO","service":"fraud-svc","trace_id":"a000000dc5a00015","message":"Fraud score returned","fields":{"payment_id":"PAY-000000dc5a-00015","local_work_ms":5,"risk_score":28,"risk_decision":"allow","event":"risk_scored"}}

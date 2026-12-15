@@ -1,0 +1,1 @@
+{"timestamp":"2026-10-14T01:58:04.000+05:30","level":"INFO","service":"deploy-svc","trace_id":"e000000000000a","message":"Applied fraud scoring database pool configuration","fields":{"event":"config_applied","target":"fraud-svc","setting":"db_pool_max","previous":50,"current":5}}
