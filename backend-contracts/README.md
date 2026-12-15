@@ -11,9 +11,9 @@
 
 ## What exists today
 
-The executable components are the [synthetic data generator](../syntheticDataGenerator/README.md) and [Oracle ingestion pilot](../RAG/ingestion/pilot/README.md). The API, application, agents, investigation tools, user-facing workflow and telemetry modules contain descriptions, not implementations. Runbook catalog entries currently contain only `id`, `title`, `risk` and `applies_to`; they are not complete procedural runbooks.
+The executable components are the [synthetic data generator](../syntheticDataGenerator/README.md), [Oracle ingestion pilot](../RAG/ingestion/pilot/README.md) and [grouped retrieval/timeline library](../RAG/retrieval/README.md). The API, application, agents, investigation tools, user-facing workflow and telemetry modules contain descriptions, not implementations. Runbook catalog entries currently contain only `id`, `title`, `risk` and `applies_to`; they are not complete procedural runbooks.
 
-The pilot reads daily objects for **six services** in the **01:45 inclusive–02:15 exclusive IST** window for a selected date. It publishes READY snapshots and four read-only views. Its documented successful snapshot was loaded into Oracle 26ai. General eight-service, 48-hour ingestion, arbitrary date ranges, retrieval and a full agent graph are future work. Do not interpret absence outside the imported coverage as evidence that no incident occurred.
+The pilot reads daily objects for **six services** in the **01:45 inclusive–02:15 exclusive IST** window for a selected date. It publishes READY snapshots and four read-only views. Its documented successful snapshot was loaded into Oracle 26ai. General eight-service, 48-hour ingestion and a full agent graph are future work. The retrieval library handles validated date ranges and reports actual snapshot coverage. Do not interpret absence outside the imported coverage as evidence that no incident occurred.
 
 ## Design principles
 
@@ -30,7 +30,7 @@ The pilot reads daily objects for **six services** in the **01:45 inclusive–02
 ## Recommended implementation order
 
 1. Agree on authenticated principal, dataset selection, coverage and stable IDs.
-2. Implement the read-only evidence adapter over the existing READY-only pilot views.
+2. Integrate the implemented read-only evidence adapter over the existing READY-only pilot views; test locally, then in Docker, before Compute deployment.
 3. Implement graph state, scope validation, bounded retries and source validation.
 4. Add asynchronous HTTP lifecycle and persisted review decisions.
 5. Add approved runbook retrieval, Scribe and draft review.

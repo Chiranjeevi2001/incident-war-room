@@ -1,0 +1,16 @@
+**
+!RAG/
+!RAG/retrieval/
+!RAG/retrieval/*.py
+!RAG/retrieval/README.md
+!RAG/retrieval/requirements.txt
+!syntheticDataGenerator/
+!syntheticDataGenerator/payloom/
+!syntheticDataGenerator/payloom/*.py
+!syntheticDataGenerator/data/
+!syntheticDataGenerator/data/service_map.json
+**/__pycache__
+**/*.pyc
+**/.env*
+**/*.pem
+**/*.key

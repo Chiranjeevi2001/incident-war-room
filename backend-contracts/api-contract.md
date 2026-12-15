@@ -91,7 +91,7 @@ The Scribe produces a report after a supported RCA/review, a runbook gap, or an 
 
 The example omits intermediate result details to keep it readable; actual responses use the models in [evidence](evidence-contract.md) and [graph](graph-contract.md). Evidence and report content can be served on dedicated endpoints to avoid repeatedly transmitting large payloads. `stage` is an allowlisted display label, not raw prompts or internal chain-of-thought. The client supplies polling frequency; avoid promising live node-start events from `updates` alone. `coverage.status` is `complete_for_requested_scope`, `partial`, or `unknown`, based on trustworthy dataset metadata, not the absence of returned events. A partial/unknown coverage response includes warnings and must not be reported as a confirmed absence of an incident.
 
-`GET /investigations/{investigation_id}/evidence?cursor=<opaque>&limit=50` returns an authorized page of exact `EventEvidence` objects. Cursor pagination is bound to investigation, principal, dataset and filters; `limit` is server-capped. Evidence must be reauthorized on each read. To avoid confusion, ranked chunks are internal by default; do not expose raw vectors.
+`GET /investigations/{investigation_id}/evidence?cursor=<opaque>&limit=50` returns an authorized page of exact `EventEvidence` objects. Cursor pagination is bound to investigation, principal, dataset and filters; `limit` is server-capped. Evidence must be reauthorized on each read. To avoid confusion, ranked evidence groups and investigation leads are internal by default; do not expose raw vectors.
 
 An example evidence page:
 

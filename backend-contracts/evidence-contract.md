@@ -1,6 +1,6 @@
 # Evidence, retrieval and data contracts
 
-**Status:** the generator and bounded ingestion pilot exist; search, reranking, timeline assembly and runtime authorization described below are proposed contracts.
+**Status:** the generator, bounded ingestion pilot and [retrieval component](../RAG/retrieval/README.md) are implemented. HTTP authentication and the agent graph remain integration work. Construct retrieval policy contexts on the server.
 
 ## Actual source record
 
@@ -34,9 +34,9 @@ All scope intervals use `[start, end)` with timezone-aware ISO 8601 timestamps; 
 | `PLP1_R_CHUNKS` | `dataset_id`, `chunk_id`, `service_name`, `parent_start_utc`, `part_no`, `first_event_utc`, `last_event_utc`, `chunk_text`, `embedding` | Service-specific two-minute parent windows split into parts. |
 | `PLP1_R_CHUNK_EVENTS` | `dataset_id`, `chunk_id`, `event_id`, `ordinal_no` | Ordered source event membership, including deliberate overlap across chunks. |
 
-All joins include `dataset_id`; only READY datasets appear in the views. The embedding is `VECTOR(1536, FLOAT32)` for Cohere Embed 4; the pilot uses `SEARCH_DOCUMENT` at ingestion. Query embedding compatibility and `SEARCH_QUERY` support, similarity metric, SQL strategy and reranker availability must be verified in the deployed environment. The pilot imports only six services for one 30-minute slice; it is not a general ingestion pipeline or a working search API. The 05:00 control, auth incident, afternoon incident and evening incident are not demonstrable through that snapshot without additional ingestion.
+All joins include `dataset_id`; only READY datasets appear in the views. The embedding is `VECTOR(1536, FLOAT32)` for Cohere Embed 4; the pilot uses `SEARCH_DOCUMENT` at ingestion. Query vectors use Cohere Embed 4 `SEARCH_QUERY`, 1536 FLOAT32. The adapter uses filtered cosine search, exact Oracle/HTTP codes and reciprocal rank fusion (`k=60`). OCI Rerank 4 Fast supplies the combined top 30 groups; Gemini 2.5 Flash assesses leads. Verify model access in each deployment environment. The pilot imports only six services for one 30-minute slice; it is not a general ingestion pipeline or a working search API. The 05:00 control, auth incident, afternoon incident and evening incident are not demonstrable through that snapshot without additional ingestion.
 
-## Runtime objects: proposed
+## Runtime objects
 
 ### RetrievedChunk
 
@@ -50,12 +50,13 @@ All joins include `dataset_id`; only READY datasets appear in the views. The emb
   "last_event_at": "2026-12-14T20:35:31.204Z",
   "event_ids": ["<actual-event-id>"],
   "sanitized_text": "<retrieved sanitized chunk text>",
-  "retrieval_score": null,
-  "rerank_score": null
+  "retrieval_score": 0.03279,
+  "retrieval_score_type": "rrf",
+  "vector_distance": 0.24
 }
 ```
 
-Times above illustrate structure only. Score values are optional; specify score type, metric and ordering in the adapter. Do not interpret a rerank score as calibrated probability. Never send vectors to the graph or HTTP client. `event_ids` come from the chunk-membership view; preserve ordinal ordering.
+Times and scores above illustrate structure only. RRF scores sort descending; cosine distance sorts ascending. Rerank scores belong to evidence groups and sort descending; they are not calibrated probabilities. Never send vectors to the graph or HTTP client. `event_ids` come from the chunk-membership view; preserve ordinal ordering.
 
 ### EventEvidence
 
@@ -75,31 +76,59 @@ Times above illustrate structure only. Score values are optional; specify score 
 
 `line_number` is illustrative; retrieve the real value. `fields` is sanitized JSON, including nested values; do not project only message. This P1 record's trace ID is a deployment observation and differs from payment request traces. Correlate the configuration change to the relevant service and chronology, not by assuming one shared trace across the whole incident.
 
-## Proposed retrieval interface
+## Retrieval interface
 
 ```text
-search_chunks(context, dataset_id, services, window, query, limit)
+search_chunks(context, dataset_id, services, window, query, limit=15)
     -> {chunks, coverage, truncated}
 
 get_chunk_events(context, dataset_id, chunk_ids, services, window)
     -> {events, truncated}
 
-get_trace_events(context, dataset_id, trace_id, services, window, limit)
+get_trace_events(context, dataset_id, trace_id, services, window, limit=None)
     -> {events, truncated}
 
 resolve_events(context, dataset_id, event_ids)
     -> {events, unresolved_ids}
 ```
 
-`context` is server-supplied principal and authorization policy, not model-controlled input. Before every call validate dataset READY and authorized; service IDs exist and are authorized; nonempty allowed service set; aware start/end; ordered window within trusted max and permitted range; query length, trace syntax, and server-defined result caps. Use bind parameters. A trace lookup must remain scoped to authorized services/time; do not use a trace ID to bypass restrictions. Follow-up expansion is a **new validated plan**, not implicit unbounded trace access.
+`context` is server-supplied principal and authorization policy, not model-controlled input. Before every call validate dataset READY and authorized; service IDs exist and are authorized; nonempty allowed service set; aware start/end; ordered window within trusted max and permitted range; query length, trace syntax, and server-defined result caps. Use bind parameters. Timeline expansion follows WARN/ERROR traces across all services authorized by the server context, including services outside the Commander's search list, within the same active window. A trace ID never bypasses authorization. A wider time window requires a **new validated plan**.
 
-Filter by service/time and dataset during retrieval, before top-k. A hybrid of exact search and vector candidates is proposed but not implemented in the pilot. Preserve a bounded per-service candidate budget so a noisy service cannot dominate. Rerank sanitized candidates; retain event-type/service diversity deterministically where useful. The existing embeddings cache in the ingestion pilot is an internal batch-resumption optimization, not a runtime investigation cache.
+Filter by service/time and dataset during retrieval, before top-k. The retrieval component implements a hybrid of exact Oracle/HTTP codes and vector ranks, capped at 15 windows per service. It builds request/change/observation groups and reranks one combined list to 30; there are no reserved change or service slots. It returns one evidence-assessed lead and up to 12 groups. Missing causal evidence becomes an explicit follow-up suggestion, not a hidden search loop. The existing embeddings cache in the ingestion pilot is an internal batch-resumption optimization, not a runtime investigation cache.
+
+## Grouped evidence interface
+
+```text
+retrieve_evidence(context, request, prior_evidence=None) -> EvidenceSelection
+build_timeline(context, selection) -> TimelineResult
+```
+
+`RetrievalRequest` contains `dataset_id`, `question`, `search_query`,
+`affected_services`, `services` and `window`. `EvidenceGroup` contains its kind
+(request/change/observation), services, times, traces, exact event IDs, compact
+redacted text and repeat metadata. Identical repeated WARN/ERROR signatures can
+collapse in compact request text only; attempts, outcomes and measurements remain
+part of the signature. Every original line remains available to the timeline.
+
+`EvidenceSelection` returns the nullable investigation lead, up to 12 groups,
+combined OCI shortlist (up to 30), unknowns, coverage, follow-up suggestion,
+truncation and stage timings. The backend validates assessed IDs and computes
+specificity 30 + affected match 25 + corroboration 20 + timing 15 + OCI relevance 10.
+The first four signals earn zero/half/full points; unknown earns zero and stays
+visible. OCI contributes ten times its score. These are priority points, not
+probabilities. The lead still requires RCA/Skeptic verification.
+
+The implementation and complete typed shapes live in
+[`RAG/retrieval/models.py`](../RAG/retrieval/models.py). Source timestamps retain
+their original ISO spelling and offsets. A timeline call uses one batched SQL
+query over selected IDs, WARN/ERROR traces and source references. No vectors or
+model-generated SQL enter graph/API state.
 
 ## Deduplication and coverage
 
 - Deduplicate chunk copies by `(dataset_id, chunk_id)`. When expanding overlapping chunks or traces, deduplicate exact records by `(dataset_id, event_id)` only.
 - Do not aggregate all similar messages into a single timeline event or drop distinct trace IDs. Chronological sort uses normalized UTC timestamp and stable tie-breakers such as service, object key and line.
-- A fixed top-k or timeline cap can omit evidence: return `truncated=true` and retain relevant coverage warnings. The proposed timeline cap is 60 exact events, with pagination/drill-down as a future extension.
+- A fixed top-k or timeline cap can omit evidence: return `truncated=true` and retain relevant coverage warnings. The timeline has no fixed event cap: all selected originals and scoped WARN/ERROR trace siblings are returned. Candidate/shortlist truncation is separate from timeline truncation.
 - Known source coverage is distinct from search results. A READY snapshot alone does not prove coverage of arbitrary times/services: inspect validated ingestion configuration and source identities. `no matches` with complete coverage is different from `partial coverage`, source unavailability and search failure. All should produce honest outcomes, not fabricated RCA.
 
 ## Redaction and access
