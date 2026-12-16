@@ -128,11 +128,20 @@ class Report(BaseModel):
     cited_event_ids: list[str] = Field(default_factory=list)
 
 
+class PriorDecision(BaseModel):
+    kind: Literal['remediation', 'report']
+    decision: Literal['approved', 'rejected', 'changes_requested', 'approve', 'reject', 'edit_and_approve', 'confirm', 'cancel']
+    runbook_id: str | None = Field(default=None, max_length=128, pattern=r'^[A-Za-z0-9_-]+$')
+
+
 class IncidentState(BaseModel):
     incident_id: str
     owner_id: str
     dataset_id: str
     question: str = Field(min_length=1, max_length=8000)
+    prior_questions: list[str] = Field(default_factory=list, max_length=3)
+    prior_context_event_ids: list[str] = Field(default_factory=list, max_length=30)
+    prior_human_decisions: list[PriorDecision] = Field(default_factory=list, max_length=6)
     incident_time: AwareDatetime | None = None
     timezone: str | None = None
     service_hint: str | None = None
@@ -158,6 +167,7 @@ class IncidentState(BaseModel):
     human_solution: str | None = None
     runbook_draft: dict[str, Any] | None = None
     report: Report | None = None
+    aggregate: dict[str, Any] | None = None
     report_id: str | None = None
     report_review: dict[str, Any] | None = None
     status: str = "received"

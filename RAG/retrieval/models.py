@@ -97,6 +97,16 @@ class DatasetInfo(Model):
     services: list[str]
     window: TimeWindow | None = None
     coverage_verified: bool = False
+    coverage_windows: list[TimeWindow] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def windows_within_dataset(self):
+        for index, window in enumerate(self.coverage_windows):
+            if self.window is None or window.start < self.window.start or window.end > self.window.end:
+                raise ValueError("Coverage window is outside the dataset bounds")
+            if index and self.coverage_windows[index - 1].end > window.start:
+                raise ValueError("Coverage windows must be ordered and nonoverlapping")
+        return self
 
 
 class RetrievedChunk(Model):

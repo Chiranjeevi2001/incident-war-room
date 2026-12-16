@@ -95,8 +95,8 @@ def vector(values):
 
 
 def prepare(config, sources, events, chunks):
-    if not 1 <= len(sources) <= 16 or not 1 <= len(events) <= 5000 or not 1 <= len(chunks) <= 2000:
-        raise ValueError("Pilot bounds are 1–16 objects, 1–5000 selected events and 1–2000 chunks")
+    if not 1 <= len(sources) <= 16 or not 1 <= len(events) <= 50000 or not 1 <= len(chunks) <= 10000:
+        raise ValueError("Import bounds are 1–16 objects, 1–50000 selected events and 1–10000 chunks")
     source_ids = {}
     source_rows = []
     for s in sorted(sources, key=lambda v: v["key"]):
@@ -195,9 +195,12 @@ def load_pilot(conn, config, sources, events, chunks):
                 ("EVENTS", erows, [None] * 5 + [oracledb.DB_TYPE_TIMESTAMP, None, None, oracledb.DB_TYPE_JSON]),
                 ("CHUNKS", crows, [None, None, None, oracledb.DB_TYPE_TIMESTAMP, None,
                                    oracledb.DB_TYPE_TIMESTAMP, oracledb.DB_TYPE_TIMESTAMP,
-                                   oracledb.DB_TYPE_CLOB, None, None, oracledb.DB_TYPE_VECTOR]),
+                                   oracledb.DB_TYPE_LONG, None, None, oracledb.DB_TYPE_VECTOR]),
                 ("CHUNK_EVENTS", links, None),
             ):
+                # DB_TYPE_LONG binds strings directly into CLOB columns, avoiding
+                # one temporary-LOB network round trip per chunk. The transaction
+                # and the published CLOB data are unchanged.
                 # Separate cursor per statement to avoid reusing unrelated bind definitions.
                 with conn.cursor() as writer:
                     binds = ", ".join(f":{n}" for n in range(1, len(rows[0]) + 2))

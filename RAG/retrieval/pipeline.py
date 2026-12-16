@@ -62,6 +62,8 @@ def _coverage(info, services, window):
         warnings.append("Services not imported: " + ", ".join(missing))
     if window.start < info.window.start or window.end > info.window.end:
         warnings.append("Requested time extends outside the imported interval.")
+    if info.coverage_windows and not any(window.start >= segment.start and window.end <= segment.end for segment in info.coverage_windows):
+        warnings.append("Requested time includes intervals not imported into this snapshot.")
     return Coverage(status="partial" if warnings else "complete_for_requested_scope", warnings=warnings)
 
 

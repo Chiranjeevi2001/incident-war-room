@@ -153,7 +153,7 @@ class OracleBatchTests(unittest.TestCase):
             return [template.model_copy(update={"event_id": item}) for item in reversed(json.loads(binds["ids"]))]
 
         store.read = read
-        with patch("RAG.retrieval.oracle.event_from_row", side_effect=lambda row: row):
+        with patch(f"{OracleEvidenceStore.__module__}.event_from_row", side_effect=lambda row: row):
             events = store.events("D", ids + ids[:1], [template.service], WINDOW)
         self.assertGreater(len(calls), 1)
         self.assertTrue(all(size <= 8000 for size in calls))
@@ -219,6 +219,15 @@ class ScopeAndSourceTests(unittest.TestCase):
         info=context().store.dataset("D")
         self.assertEqual(_coverage(info.model_copy(update={"coverage_verified":False}),["fraud-svc"],WINDOW).status,"unknown")
         self.assertEqual(_coverage(info.model_copy(update={"services":["fraud-svc"]}),["payments-svc"],WINDOW).status,"partial")
+
+    def test_disjoint_snapshot_never_claims_gaps_are_complete(self):
+        from .pipeline import _coverage
+        info = MemoryStore(fixture_events()).dataset("D")
+        segment = TimeWindow(start=START, end=START+timedelta(minutes=30))
+        info = info.model_copy(update={"coverage_windows":[segment]})
+        self.assertEqual(_coverage(info, ["fraud-svc"], segment).status, "complete_for_requested_scope")
+        gap = TimeWindow(start=START+timedelta(hours=1), end=START+timedelta(hours=2))
+        self.assertEqual(_coverage(info, ["fraud-svc"], gap).status, "partial")
 
 
 class GroupAndTimelineTests(unittest.TestCase):

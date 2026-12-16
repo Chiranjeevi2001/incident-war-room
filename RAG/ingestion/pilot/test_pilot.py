@@ -42,6 +42,17 @@ class TestIncidentIngestion(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "MD5"):
             sample.read_object(self.storage, self.dest, dict(self.item, md5="bad"), DAY, START, END)
 
+    def test_disjoint_evaluation_slices_exclude_gaps_and_preserve_source_lines(self):
+        raw = b"\n".join(json.dumps(event(t)).encode() for t in ("01:50:00", "03:00:00", "09:14:00"))
+        obj = self.storage.get_object.return_value
+        obj.headers["Content-Length"] = str(len(raw))
+        obj.data.iter_content.return_value = [raw]
+        item = dict(self.item, size=len(raw), md5=base64.b64encode(hashlib.md5(raw, usedforsecurity=False).digest()).decode())
+        windows = pilot.evaluation_windows(DAY)
+        _, selected = sample.read_object(self.storage, self.dest, item, DAY, windows[0][0], windows[-1][1], windows=windows)
+        self.assertEqual([entry["line"] for entry in selected], [1, 3])
+        self.assertEqual(len(windows), 5)
+
     def test_manifest_lists_only_exact_six_objects(self):
         self.storage.get_bucket.return_value.data = SimpleNamespace(
             id="bucket-id", compartment_id="project", namespace="ns", name="logs")

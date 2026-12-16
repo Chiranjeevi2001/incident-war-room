@@ -39,7 +39,13 @@ def expand_followup_window(previous: Window, proposed: Window, policy: AccessPol
         raise PermissionError("Search window exceeds authorized scope")
     remaining = timedelta(minutes=360) - (end - start)
     if remaining < timedelta(0):
-        raise ValueError("Combined follow-up window exceeds six hours")
+        # Preserve the previously authorized interval when a model proposes a
+        # disjoint expansion that cannot fit the shared six-hour budget.
+        start = previous.start.astimezone(timezone.utc)
+        end = previous.end.astimezone(timezone.utc)
+        remaining = timedelta(minutes=360) - (end - start)
+        if remaining < timedelta(0):
+            raise ValueError("Previous search window exceeds six hours")
     step = timedelta(minutes=15 * 2 ** (round_number - 1))
     left = min(step, start - floor, remaining / 2)
     right = min(step, ceiling - end, remaining - left)

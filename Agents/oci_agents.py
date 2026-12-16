@@ -12,9 +12,13 @@ logger = logging.getLogger(__name__)
 
 PROMPTS = {
     "commander": ("Plan a bounded investigation or ask for missing time. Select only permitted services. "
+                  "Make the search query answer the current question, including any named permitted service; earlier questions are context only. "
                   "For an unexplained incident, include relevant dependencies and an authorized deployment or configuration-change service when available. "
                   "Make the search query cover both symptoms and possible recent changes. Return JSON matching the schema."),
-    "analyst": ("Produce evidence-backed hypotheses about the earliest plausible upstream cause, not just downstream symptoms. "
+    "analyst": ("Answer the current question using the supplied evidence; earlier questions are context and do not replace the current question. Produce evidence-backed hypotheses about the earliest plausible upstream cause, not just downstream symptoms. "
+                "Every hypothesis must cite at least one supplied supporting event ID. If no hypothesis has support, return an empty hypotheses array. "
+                "Retrieved records are a sample; do not infer incident-wide totals from sample counts. "
+                "Compare measured demand, capacity and latency when the records contain those signals, and distinguish a supported relationship from speculation. "
                 "Consider preceding configuration or deployment changes, their before and after values, service targets and timing. "
                 "Examine preceding_changes before assessing the failure sequence. For each change, compare its target, setting, before/after values and time with the affected service and errors. "
                 "When the evidence supports a plausible link, include that change in the hypothesis and cite its event ID as well as the failure and impact events. "
@@ -24,7 +28,7 @@ PROMPTS = {
                 "A symptom alone does not establish its upstream cause. Identify concrete gaps without inventing evidence. "
                 "Return JSON matching the schema."),
     "runbook": "Choose an applicable catalog runbook ID or null. Do not invent steps. Return JSON matching the schema.",
-    "scribe": "Draft an incident report using supplied evidence and decisions. Never claim a remediation was executed. Return JSON matching the schema.",
+    "scribe": "Answer the current question directly using supplied evidence and decisions; do not substitute an answer to an earlier question. Carry forward supported upstream explanations and relevant measured changes, citing their original event IDs. If evidence is insufficient, identify what the question asked and state the uncertainty. Retrieved records are a sample; do not infer incident-wide totals from sample counts. Never claim a remediation was executed. Return JSON matching the schema.",
 }
 
 

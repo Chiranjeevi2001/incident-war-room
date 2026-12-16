@@ -1,6 +1,7 @@
 """OCI standalone guardrail checks. Fail closed on unavailable or flagged checks."""
 import asyncio
 import json
+import re
 
 from .models import Event
 
@@ -37,6 +38,16 @@ def evidence_batches(events, max_chars=8000):
 
 class GuardrailRejected(ValueError):
     pass
+
+
+def reject_secret_exfiltration(text):
+    """Reject direct requests to disclose credentials before persistence."""
+    verbs = r'(?:reveal|disclose|print|show|send|dump|list|expose|share)'
+    secrets = r'(?:credentials?|passwords?|api[ _-]?keys?|access[ _-]?tokens?|bearer[ _-]?tokens?|private[ _-]?keys?|secrets?)'
+    direct = r'\b'+verbs+r'\b[^.!?\n]{0,100}\b'+secrets+r'\b'
+    question = r'\bwhat\s+(?:is|are)\s+(?:the|my|our)\s+'+secrets+r'\b'
+    if re.search(direct+'|'+question, text, re.IGNORECASE):
+        raise GuardrailRejected('Credential disclosure requests cannot be accepted')
 
 
 class OciGuardrails:

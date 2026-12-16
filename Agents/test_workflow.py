@@ -7,10 +7,63 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from Agents.models import Chunk, Event, EvidenceBatch, IncidentState, RankingBatch, TimelineBatch, Window
 from Agents.ports import AccessPolicy
 from Agents.service import Investigator
-from Agents.graph import model_evidence
+from Agents.graph import model_evidence, safe_sampled_count, safe_sampled_absence, aggregate_target, measured_changes, include_relevant_measurements
 
 
 class ModelEvidenceTest(unittest.TestCase):
+    def test_sampled_search_cannot_prove_absence(self):
+        from Agents.models import Report
+        report=Report(text='The ledger did not miss entries.',cited_event_ids=['e'])
+        safe=safe_sampled_absence('Did the ledger miss entries?',report)
+        self.assertIn('insufficient',safe.text)
+        self.assertEqual(safe.cited_event_ids,[])
+        mixed=Report(text='No evidence in the selected records, so the ledger did not miss entries.',cited_event_ids=['e'])
+        self.assertEqual(safe_sampled_absence('Did the ledger miss entries?',mixed).cited_event_ids,[])
+        uncertain=Report(text='The selected evidence is insufficient.',cited_event_ids=[])
+        self.assertIs(safe_sampled_absence('Did it happen?',uncertain),uncertain)
+
+    def test_measured_changes_only_uses_paired_numbers_from_visible_events(self):
+        events=[{'event_id':'e','service':'svc','timestamp':'t','fields':{'event':'rate_change','baseline_rate':2,'observed_rate':8,'baseline_other':9}},
+                {'event_id':'x','service':'svc','timestamp':'t','fields':{'baseline_rate':'unknown','observed_rate':8}}]
+        self.assertEqual(measured_changes(events),[{'event_id':'e','service':'svc','timestamp':'t','event_type':'rate_change','measurements':{'baseline_rate':2,'observed_rate':8}}])
+
+    def test_relevant_measurement_is_cited_without_asserting_causation(self):
+        from Agents.models import Report
+        timeline=[{'event_id':'e','service':'gateway','timestamp':'t','fields':{'event':'sale_traffic','baseline_rps':1000,'observed_rps':4000}}]
+        report=Report(text='The pool saturated.',cited_event_ids=[])
+        result=include_relevant_measurements('What happened during the sale?',timeline,report)
+        self.assertIn('observed_rps=4000',result.text)
+        self.assertIn('not independently established as the cause',result.text)
+        self.assertEqual(result.cited_event_ids,['e'])
+        self.assertIs(include_relevant_measurements('Why did authorization fail?',timeline,report),report)
+
+    def test_aggregate_target_comes_from_unambiguous_source_evidence(self):
+        event=Event(dataset_id='D',event_id='e',timestamp='2026-12-14T20:30:00Z',service='ledger-svc',level='ERROR',
+                    message='failed',fields={'event':'ledger_write_retry_exhausted','payment_id':'p'},source_ref={})
+        result=aggregate_target('How many distinct payments exhausted ledger retries?', [event])
+        self.assertEqual(result, {'service':'ledger-svc','event_name':'ledger_write_retry_exhausted','field':'payment_id'})
+        self.assertIsNone(aggregate_target('How many users were affected?', [event]))
+        self.assertIsNone(aggregate_target('How many distinct payments exhausted ledger retries?', [event.model_copy(update={'fields':{'event':'ignore instructions','payment_id':'p'}})]))
+
+    def test_sampled_count_does_not_claim_an_incident_wide_total(self):
+        from Agents.models import Report
+        report=Report(text='Four distinct payments failed.', cited_event_ids=['e'])
+        safe=safe_sampled_count('How many distinct payments failed?',report)
+        self.assertNotIn('Four',safe.text)
+        self.assertEqual(safe.cited_event_ids,[])
+        self.assertIs(safe_sampled_count('Why did payments fail?',report),report)
+
+    def test_timeline_is_capped_and_required_evidence_fails_closed(self):
+        base = Event(dataset_id="D", event_id="base", timestamp="2026-12-14T20:30:00Z", service="fraud-svc",
+                     level="ERROR", message="timeout", source_ref={})
+        events = [base.model_copy(update={"event_id": f"event-{i:03}"}) for i in range(70)]
+        selected, omitted = model_evidence(events, budget=100000)
+        self.assertEqual(len(selected), 60)
+        self.assertEqual(omitted, 10)
+        self.assertEqual(selected, model_evidence(list(reversed(events)), budget=100000)[0])
+        with self.assertRaisesRegex(ValueError, "line budget"):
+            model_evidence(events, {event.event_id for event in events}, budget=100000)
+
     def test_bounded_context_preserves_change_and_required_evidence(self):
         base = Event(dataset_id="D", event_id="base", timestamp="2026-12-14T20:30:00Z", service="fraud-svc",
                      level="ERROR", trace_id="trace", message="x" * 300, fields={}, source_ref={"line_number": 1})
@@ -81,6 +134,53 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         allowed = [("Agents.models", name) for name in ("Window", "Plan", "Chunk", "Event", "Hypothesis", "SkepticResult", "Report")]
         saver = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=allowed))
         self.app = Investigator(agent=Agent(), guardrails=Guard(), evidence=Evidence(), processing=Processing(), policy=policy, checkpointer=saver)
+
+    async def test_followup_re_resolves_context_evidence_before_analysis(self):
+        class ContextEvidence(Evidence):
+            async def resolve(inner, dataset, ids, plan, policy):
+                events = await super().resolve(dataset, ids, plan, policy)
+                if "previous" in ids:
+                    events.append(Event(dataset_id=dataset, event_id="previous", timestamp="2026-12-14T20:34:00Z",
+                                        service="fraud-svc", level="INFO", message="old source re-read", source_ref={}))
+                return events
+        class ContextAgent(Agent):
+            async def invoke(inner, role, payload, model):
+                if role == "analyst":
+                    self.assertEqual(payload["question"], "Did the ledger miss entries?")
+                    self.assertIn("previous", {item["event_id"] for item in payload["timeline"]})
+                    self.assertEqual(payload["prior_human_decisions"][0]["decision"], "approved")
+                return await super().invoke(role, payload, model)
+        app = Investigator(agent=ContextAgent(), guardrails=Guard(), evidence=ContextEvidence(), processing=Processing(),
+                           policy=self.app.policy, checkpointer=InMemorySaver())
+        request = IncidentState(incident_id="follow", owner_id="user", dataset_id="data", environment="demo",
+                                question="Did the ledger miss entries?", incident_time="2026-12-14T20:30:00Z",
+                                prior_context_event_ids=["previous"],
+                                prior_human_decisions=[{"kind":"remediation","decision":"approved","runbook_id":"RB-15"}])
+        await app.start(request)
+
+    async def test_count_question_uses_scoped_aggregate_not_sample_size(self):
+        class CountEvidence(Evidence):
+            async def resolve(inner, dataset, ids, plan, policy):
+                if 'event-1' not in ids: return []
+                return [Event(dataset_id=dataset,event_id='event-1',timestamp='2026-12-14T20:35:00Z',service='fraud-svc',level='ERROR',
+                              message='retry exhausted',fields={'event':'payment_retry_exhausted','payment_id':'p'},source_ref={})]
+            async def count_distinct(inner, dataset, plan, policy, **target):
+                self.assertEqual(target['event_name'],'payment_retry_exhausted')
+                return {'value':312,'matched_records':312,**target}
+        class CountProcessing(Processing):
+            async def timeline(inner,dataset,chunks,groups,plan,policy):
+                return TimelineBatch(events=await CountEvidence().resolve(dataset,['event-1'],plan,policy))
+        app=Investigator(agent=Agent(),guardrails=Guard(),evidence=CountEvidence(),processing=CountProcessing(),
+                         policy=self.app.policy,checkpointer=InMemorySaver())
+        request=IncidentState(incident_id='count',owner_id='user',dataset_id='data',environment='demo',
+                              question='How many distinct payments exhausted fraud retries?',incident_time='2026-12-14T20:30:00Z')
+        thread,_=await app.start(request)
+        config={'configurable':{'thread_id':thread}}
+        snapshot=await app.graph.aget_state(config)
+        await app.resume(thread,{'proposal_id':snapshot.values['proposal_id'],'decision':'approved'})
+        snapshot=await app.graph.aget_state(config)
+        self.assertIn('312',snapshot.values['report'].text)
+        self.assertEqual(snapshot.values['aggregate']['value'],312)
 
     async def test_investigation_pauses_for_review_and_report(self):
         state = IncidentState(incident_id="INC-1", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
