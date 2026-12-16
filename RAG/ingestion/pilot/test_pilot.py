@@ -53,6 +53,17 @@ class TestIncidentIngestion(unittest.TestCase):
         self.assertEqual([entry["line"] for entry in selected], [1, 3])
         self.assertEqual(len(windows), 5)
 
+    def test_planted_private_markers_removed_before_chunking_and_embeddings(self):
+        record = event('01:50:00')
+        record['message'] = 'request failed token=planted-message-marker for sample@example.invalid'
+        record['fields'] = {'nested': {'api_key': 'planted-field-marker'}, 'event': 'request_failed'}
+        _, sanitized = sample.validate_record('fraud-svc', json.dumps(record), DAY)
+        chunks = sample.build_chunks([{'key': self.key, 'line': 1, 'record': sanitized}], len)
+        serialized = json.dumps({'record': sanitized, 'chunks': chunks})
+        for marker in ('planted-message-marker', 'sample@example.invalid', 'planted-field-marker'):
+            self.assertNotIn(marker, serialized)
+        self.assertIn('[REDACTED]', serialized)
+
     def test_manifest_lists_only_exact_six_objects(self):
         self.storage.get_bucket.return_value.data = SimpleNamespace(
             id="bucket-id", compartment_id="project", namespace="ns", name="logs")

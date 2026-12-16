@@ -63,7 +63,7 @@ class FixtureAgent:
             change = next(event for event in payload["timeline"] if event["fields"].get("setting") == "db_pool_max")
             result = {"hypotheses": [{"summary": "Inspect the fraud database pool configuration", "supporting_event_ids": [change["event_id"]], "confidence": "medium", "confidence_reason": "Fixture source event"}]}
         elif role == "skeptic":
-            result = {"verdict": "supported", "reason": "Fixture decision"}
+            result = {"verdict": "supported", "reason": "Fixture decision", "actionable_incident": True}
         elif role == "runbook":
             result = {"runbook_id": None, "reason": "Fixture gap"}
         else:

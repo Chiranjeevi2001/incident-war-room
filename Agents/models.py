@@ -116,6 +116,8 @@ class SkepticResult(BaseModel):
     suggested_next_search: str | None = None
     supported_hypothesis_index: int | None = Field(default=None, ge=0, strict=True,
         description="Zero-based supported hypothesis index; required when more than one hypothesis exists.")
+    actionable_incident: bool = Field(default=False, strict=True,
+        description="True only when supported evidence establishes an incident requiring remediation; ordinary observations are false.")
 
 
 class RunbookResult(BaseModel):

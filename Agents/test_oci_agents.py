@@ -1,12 +1,12 @@
 """Exercise session lifecycle and output validation without network calls."""
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from oci.exceptions import ServiceError
 
 from Agents.models import RunbookResult
-from Agents.oci_agents import AgentOutputError, OciAgents, PROMPTS
+from Agents.oci_agents import AgentOutputError, OciAgents, PROMPTS, service_error_category
 
 
 def response(text):
@@ -27,11 +27,17 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.chat.call_args_list[1].args[1].session_id, "test-session")
         self.client.delete_session.assert_called_once_with("endpoint", "test-session")
 
-    async def test_invalid_output_is_retried_once(self):
-        self.client.chat.side_effect = [response("invalid"), response("still invalid")]
+    async def test_invalid_output_is_retried_twice(self):
+        self.client.chat.side_effect = [response("invalid"), response("still invalid"), response("invalid again")]
         with self.assertRaises(AgentOutputError):
             await self.agent.invoke("runbook", {}, RunbookResult)
-        self.assertEqual(self.client.chat.call_count, 2)
+        self.assertEqual(self.client.chat.call_count, 3)
+
+    async def test_second_structured_retry_can_recover(self):
+        self.client.chat.side_effect = [response("invalid"), response("still invalid"), response('{"runbook_id":null,"reason":"None"}')]
+        result = await self.agent.invoke("runbook", {}, RunbookResult)
+        self.assertIsNone(result.runbook_id)
+        self.assertEqual(self.client.chat.call_count, 3)
 
     async def test_retry_explains_schema_error_without_repeating_invalid_output(self):
         self.client.chat.side_effect = [response('secret invalid data'), response('{"runbook_id":null,"reason":"None"}')]
@@ -53,10 +59,10 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.agent.invoke("runbook", {}, RunbookResult)
 
     async def test_empty_response_is_retried_and_reported_cleanly(self):
-        self.client.chat.side_effect = [SimpleNamespace(data=None), SimpleNamespace(data=None)]
+        self.client.chat.side_effect = [SimpleNamespace(data=None)] * 3
         with self.assertRaisesRegex(AgentOutputError, "Invalid structured output"):
             await self.agent.invoke("runbook", {}, RunbookResult)
-        self.assertEqual(self.client.chat.call_count, 2)
+        self.assertEqual(self.client.chat.call_count, 3)
 
     async def test_unexpected_tool_request_is_not_executed(self):
         self.client.chat.return_value = SimpleNamespace(data=SimpleNamespace(required_actions=["unexpected"]))
@@ -70,3 +76,23 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self.agent.invoke("runbook", {}, RunbookResult)
         self.client.delete_session.assert_called_once_with("endpoint", "test-session")
+
+    async def test_transient_service_error_is_retried_without_logging_message(self):
+        self.client.chat.side_effect = [ServiceError(503, 'Unavailable', {}, 'private evidence marker'),
+                                        response('{"runbook_id":null,"reason":"None"}')]
+        with patch('Agents.oci_agents.asyncio.sleep') as sleep, self.assertLogs('Agents.oci_agents', level='WARNING') as logs:
+            result = await self.agent.invoke('runbook', {}, RunbookResult)
+        self.assertIsNone(result.runbook_id)
+        sleep.assert_awaited_once()
+        self.assertNotIn('private evidence marker', ' '.join(logs.output))
+        self.assertEqual(self.client.chat.call_count, 2)
+
+    async def test_client_error_is_not_retried(self):
+        self.client.chat.side_effect = ServiceError(400, 'BadRequest', {}, 'invalid request')
+        with self.assertRaises(ServiceError):
+            await self.agent.invoke('runbook', {}, RunbookResult)
+        self.assertEqual(self.client.chat.call_count, 1)
+
+    def test_service_error_classification_never_returns_service_text(self):
+        self.assertEqual(service_error_category(ServiceError(400, 'BadRequest', {}, 'input exceeds token limit private marker')), 'input_limit')
+        self.assertEqual(service_error_category(ServiceError(400, 'BadRequest', {}, 'private marker')), 'other')

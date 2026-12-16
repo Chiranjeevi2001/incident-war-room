@@ -75,6 +75,18 @@ def safe_sampled_absence(question, report):
     return report
 
 
+def insufficient_evidence_report(question, timeline):
+    """Show literal selected observations without inferring a population outcome."""
+    observations = [event for event in timeline if event.get('message', '').strip()][:3]
+    text = f'The selected evidence is insufficient to answer: {question[:500]}. '
+    if observations:
+        text += 'Selected source records show: ' + '; '.join(
+            f"{event['service']}: {event['message'][:300]}" for event in observations
+        ) + '. '
+    text += 'The search returns a sample and cannot rule out other evidence in the requested window.'
+    return Report(text=text, cited_event_ids=[event['event_id'] for event in observations])
+
+
 def model_evidence(events, required_ids=(), budget=14000):
     """Select bounded model context; the full evidence remains in graph state."""
     required = set(required_ids)
@@ -170,6 +182,28 @@ def include_relevant_measurements(question, timeline, report):
         label = item['event_type'].replace('_',' ') or item['service']
         text = report.text + f' Related measurement (not independently established as the cause): {label}, {observation}.'
         return Report(text=text, cited_event_ids=list(dict.fromkeys([*report.cited_event_ids,item['event_id']])))
+    return report
+
+
+def include_preceding_configuration(timeline, report):
+    """Keep a directly observed change related to a cited failure visible."""
+    for index in range(len(timeline) - 1, -1, -1):
+        change = timeline[index]
+        fields = change.get('fields') or {}
+        target, setting = fields.get('target'), fields.get('setting')
+        previous, current = fields.get('previous'), fields.get('current')
+        if (change.get('service') != 'deploy-svc' or not isinstance(target, str)
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', target)
+                or not isinstance(setting, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', setting)
+                or type(previous) not in (int, float) or type(current) not in (int, float)
+                or previous == current or setting.lower() in report.text.lower()):
+            continue
+        if not any(event['event_id'] in report.cited_event_ids and event.get('service') == target
+                   and event.get('level') in {'WARN', 'ERROR'} for event in timeline[index + 1:]):
+            continue
+        text = (report.text + f' A preceding configuration record for {target} changed {setting} '
+                f'from {previous} to {current}; its causal role is not established by timing alone.')
+        return Report(text=text, cited_event_ids=list(dict.fromkeys([*report.cited_event_ids, change['event_id']])))
     return report
 
 
@@ -362,9 +396,7 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
             await guardrails.check(batch)
         timeline, omitted = model_evidence(state.timeline)
         warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
-        changes = [event for event in timeline if event["service"] == "deploy-svc" or
-                   ("previous" in event["fields"] and "current" in event["fields"])]
-        result = await agent.invoke("analyst", {"question": state.question, "prior_questions": state.prior_questions, "prior_human_decisions":[d.model_dump() for d in state.prior_human_decisions], "preceding_changes": changes, "measured_changes": measured_changes(timeline),
+        result = await agent.invoke("analyst", {"question": state.question, "prior_questions": state.prior_questions, "prior_human_decisions":[d.model_dump() for d in state.prior_human_decisions],
                                     "timeline": timeline, "coverage": state.coverage, "retrieval_warnings": warnings}, AnalystResult)
         visible_ids = {event["event_id"] for event in timeline}
         validate_citations(result.hypotheses, [event for event in state.timeline if event.event_id in visible_ids])
@@ -376,7 +408,9 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
 
     async def skeptic(state):
         required = {eid for hypothesis in state.hypotheses for eid in hypothesis.supporting_event_ids}
-        timeline, omitted = model_evidence(state.timeline, required)
+        # Skeptic receives the required support records plus a bounded sample;
+        # schema and workflow metadata can otherwise push OCI requests over its limit.
+        timeline, omitted = model_evidence(state.timeline, required, budget=5000)
         warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
         result = await agent.invoke("skeptic", {"question": state.question, "hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "timeline": timeline, "coverage": state.coverage, "retrieval_warnings": warnings}, SkepticResult)
         if result.verdict == "supported" and (not state.hypotheses or state.coverage != "complete"):
@@ -394,7 +428,7 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         return {"skeptic_review": result}
 
     def after_skeptic(state):
-        if state.skeptic_review.verdict == "supported":
+        if state.skeptic_review.verdict == "supported" and state.skeptic_review.actionable_incident:
             return "runbook"
         if state.skeptic_review.verdict == "investigate_further" and state.investigation_round < 2:
             return "retry"
@@ -487,7 +521,9 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
 
     async def scribe(state):
         required = {eid for hypothesis in state.hypotheses for eid in hypothesis.supporting_event_ids}
-        timeline, omitted = model_evidence(state.timeline, required)
+        # Keep the final role below OCI agent request limits after JSON schema
+        # and workflow metadata are added. Required hypothesis citations stay in.
+        timeline, omitted = model_evidence(state.timeline, required, budget=2500)
         warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
         target = aggregate_target(state.question, state.timeline)
         if target and hasattr(evidence, 'count_distinct'):
@@ -504,15 +540,20 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
                             'aggregate':aggregate, 'status':'awaiting_report_review'}
                 except Exception as exc:
                     logger.warning('scoped aggregate unavailable error_type=%s',type(exc).__name__)
-        report = await agent.invoke("scribe", {"question": state.question, "prior_human_decisions":[d.model_dump() for d in state.prior_human_decisions], "timeline": timeline, "measured_changes":measured_changes(timeline), "hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "skeptic": state.skeptic_review.model_dump(mode="json") if state.skeptic_review else None, "runbook": state.runbook, "runbook_basis_services": state.runbook_basis_services, "review": state.review, "human_solution": state.human_solution, "coverage": state.coverage, "retrieval_warnings": warnings}, Report)
-        if not set(report.cited_event_ids) <= {e["event_id"] for e in timeline}:
-            raise ValueError("Report cites unknown evidence")
         if not state.hypotheses:
-            report = Report(text=f'The selected evidence is insufficient to answer: {state.question[:500]}. The search is a sample and cannot rule out other evidence in the requested window.', cited_event_ids=[])
-        elif not is_count_question(state.question):
-            report = include_relevant_measurements(state.question, timeline, report)
+            report = insufficient_evidence_report(state.question, timeline)
+        else:
+            report = await agent.invoke("scribe", {"question": state.question, "prior_human_decisions":[d.model_dump() for d in state.prior_human_decisions], "timeline": timeline, "hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "skeptic": state.skeptic_review.model_dump(mode="json") if state.skeptic_review else None, "runbook": state.runbook, "runbook_basis_services": state.runbook_basis_services, "review": state.review, "human_solution": state.human_solution, "coverage": state.coverage, "retrieval_warnings": warnings}, Report)
+            if not set(report.cited_event_ids) <= {e["event_id"] for e in timeline}:
+                raise ValueError("Report cites unknown evidence")
+            if not is_count_question(state.question):
+                report = include_relevant_measurements(state.question, timeline, report)
+                report = include_preceding_configuration(timeline, report)
         report = safe_sampled_count(state.question, report)
-        report = safe_sampled_absence(state.question, report)
+        if state.hypotheses:
+            report = safe_sampled_absence(state.question, report)
+        if 'the search returns a sample and cannot rule out other evidence in the requested window' not in report.text.lower():
+            report = report.model_copy(update={'text': report.text + ' The search returns a sample and cannot rule out other evidence in the requested window.'})
         await guardrails.check(report.text)
         return {"report": report, "report_id": str(uuid4()), "status": "awaiting_report_review"}
 

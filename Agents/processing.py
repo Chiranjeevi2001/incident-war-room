@@ -1,5 +1,6 @@
 """Graph adapter for the shared grouping, reranking and timeline components."""
 import asyncio
+import re
 
 from RAG.retrieval.models import Coverage, EvidenceGroup, EvidenceSelection, RetrievalRequest, TimeWindow
 from RAG.retrieval.pipeline import _events, _expand, build_groups, build_timeline
@@ -7,6 +8,15 @@ from syntheticDataGenerator.payloom.json_logs import _redact_text
 
 from .models import Event, RankingBatch, TimelineBatch
 from .policy import validate_plan
+
+
+def count_event_hint(question):
+    normalized = re.sub(r"[^a-z0-9]+", " ", question.lower())
+    if (re.search(r"\b(how many|number of|count of|distinct)\b", normalized)
+            and "ledger" in normalized and "retr" in normalized
+            and any(term in normalized for term in ("exhaust", "fail", "retry"))):
+        return "ledger_write_retry_exhausted"
+    return None
 
 
 class SharedProcessing:
@@ -66,7 +76,24 @@ class SharedProcessing:
         ranked = [chunk.model_copy(update={"rerank_score": max((scores.get(i, 0) for i in chunk.event_ids), default=0)}) for chunk in chunks]
         shortlist.sort(key=lambda entry: (-entry[0], entry[1].group_id))
         change_ids = {group.group_id for _, group in change_shortlist}
-        selected_entries = [entry for entry in shortlist if entry[1].group_id not in change_ids][:12-len(change_shortlist)] + change_shortlist
+        event_hint = count_event_hint(question)
+        hint_groups = [group for group in groups if event_hint and f'"event": "{event_hint}"' in group.text
+                       and group.group_id not in change_ids]
+        hinted = []
+        if hint_groups:
+            hint_ranks = context.ai.rerank(safe_question, hint_groups, min(10, len(hint_groups)))
+            hint_seen = set()
+            for index, score in hint_ranks:
+                if type(index) is not int or index in hint_seen or not 0 <= index < len(hint_groups) or not 0 <= score <= 1:
+                    raise ValueError("Invalid event rerank result")
+                hint_seen.add(index)
+                hinted.append((score, hint_groups[index]))
+            if len(hint_seen) != min(10, len(hint_groups)):
+                raise ValueError("Incomplete event rerank result")
+        reserved_ids = change_ids | {group.group_id for _, group in hinted}
+        remaining = [entry for entry in shortlist if entry[1].group_id not in reserved_ids]
+        general_slots = 12 - len(change_shortlist) - len(hinted)
+        selected_entries = remaining[:general_slots] + hinted + change_shortlist
         selected = [group.model_copy(update={"rerank_score": score}).model_dump(mode="json")
                     for score, group in selected_entries]
         return RankingBatch(chunks=sorted(ranked, key=lambda c: (-c.rerank_score, c.chunk_id)), groups=selected,

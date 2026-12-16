@@ -12,7 +12,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from Agents.models import IncidentState, Plan, Window
 from Agents.oracle_evidence import OracleEvidence
 from Agents.ports import AccessPolicy
-from Agents.processing import SharedProcessing
+from Agents.processing import SharedProcessing, count_event_hint
 from Agents.service import Investigator
 from Agents.test_workflow import Guard
 from RAG.retrieval.test_retrieval import FakeAI, MemoryStore, SERVICES, WINDOW, fixture_events
@@ -27,7 +27,7 @@ class IncidentAgent:
             target = next((e for e in events if e["fields"].get("setting") == "db_pool_max"), events[0])
             data = {"hypotheses": [{"summary": "Investigate the observed configuration change", "supporting_event_ids": [target["event_id"]], "confidence": "medium", "confidence_reason": "Source event"}]}
         elif role == "skeptic":
-            data = {"verdict": "supported", "reason": "Fixture evidence"}
+            data = {"verdict": "supported", "reason": "Fixture evidence", "actionable_incident": True}
         elif role == "runbook":
             data = {"runbook_id": None, "reason": "No matching fixture"}
         else:
@@ -76,6 +76,53 @@ class IntegratedGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ranked.truncated)
         self.assertTrue(ranked.selection_truncated)
         self.assertEqual(len(timeline.events), 12)
+
+    async def test_ledger_count_query_reserves_slots_for_matching_retry_events(self):
+        template = self.store.all[0]
+        events = []
+        for i in range(26):
+            target = i < 10
+            events.append(template.model_copy(update={
+                "event_id": f"LEDGER-{i:02}", "service": "ledger-svc",
+                "timestamp": (WINDOW.start + timedelta(minutes=10, seconds=i)).isoformat(),
+                "trace_id": f"ledger-trace-{i}", "level": "ERROR" if target else "INFO",
+                "message": "retry exhausted" if target else "routine observation",
+                "fields": {"event": "ledger_write_retry_exhausted" if target else "routine_event",
+                           "payment_id": f"payment-{i}"},
+                "source_ref": template.source_ref.model_copy(update={"line_number": i + 1})}))
+        evidence = OracleEvidence(None, None, None, store=MemoryStore(events), models=FakeAI())
+        processing = SharedProcessing(evidence)
+        plan = self.plan.model_copy(update={"services": ["ledger-svc"]})
+        question = "How many distinct payments exhausted ledger retries during the afternoon failover?"
+        self.assertEqual(count_event_hint(question), "ledger_write_retry_exhausted")
+        found = await evidence.search("D", plan, self.policy)
+        ranked = await processing.rank(question, found.chunks, plan, self.policy)
+        selected = {event_id for group in ranked.groups for event_id in group["event_ids"]}
+        self.assertTrue({f"LEDGER-{i:02}" for i in range(10)} <= selected)
+        self.assertEqual(len(ranked.groups), 12)
+
+    async def test_count_hint_can_recover_groups_outside_general_shortlist(self):
+        class DownrankTargets(FakeAI):
+            def rerank(self, question, groups, top_n):
+                indices = sorted(range(len(groups)), key=lambda i: 'ledger_write_retry_exhausted' in groups[i].text)
+                return [(i, .5) for i in indices[:top_n]]
+        template = self.store.all[0]
+        events = []
+        for i in range(42):
+            target = i >= 40
+            events.append(template.model_copy(update={
+                'event_id': f'target-{i}', 'service': 'ledger-svc',
+                'timestamp': (WINDOW.start + timedelta(minutes=10, seconds=i)).isoformat(),
+                'trace_id': f'trace-{i}', 'level': 'ERROR' if target else 'INFO',
+                'fields': {'event': 'ledger_write_retry_exhausted' if target else 'routine_event', 'payment_id': f'p-{i}'},
+                'source_ref': template.source_ref.model_copy(update={'line_number': i + 1})}))
+        evidence = OracleEvidence(None, None, None, store=MemoryStore(events), models=DownrankTargets())
+        processing = SharedProcessing(evidence)
+        plan = self.plan.model_copy(update={'services': ['ledger-svc']})
+        found = await evidence.search('D', plan, self.policy)
+        ranked = await processing.rank('How many payments exhausted ledger retries?', found.chunks, plan, self.policy)
+        selected = {eid for group in ranked.groups for eid in group['event_ids']}
+        self.assertTrue({'target-40', 'target-41'} <= selected)
 
     async def test_group_reranking_is_not_lost_when_a_chunk_contains_many_traces(self):
         class PickLastGroup(FakeAI):

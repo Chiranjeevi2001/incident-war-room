@@ -15,10 +15,19 @@ def utc(value):
 
 
 def code_pattern(query: str) -> str | None:
-    """Only explicit codes; a bare number such as a year is not an HTTP code."""
+    """Match explicit diagnostic codes and event identifiers, never arbitrary text."""
     codes = sorted(set(re.findall(r"\bORA-\d{5}\b", query.upper())))
     http = sorted(set(re.findall(r"\bHTTP\s+([1-5]\d{2})\b", query.upper())))
-    parts = codes + [r'(HTTP[[:space:]]+|"status"[[:space:]]*:[[:space:]]*)' + n for n in http]
+    # Exact event names such as ledger_write_retry_exhausted are common in
+    # incident follow-ups. Bound both count and length before building a regex.
+    events = sorted(set(re.findall(r'\b[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+){2,}\b', query)))[:8]
+    events = [event for event in events if len(event) <= 80]
+    # Map this documented incident vocabulary to its exact source event type.
+    # This adds a lexical candidate path alongside vector similarity.
+    normalized = re.sub(r'[^a-z0-9]+', ' ', query.lower())
+    if 'ledger' in normalized and 'retr' in normalized and any(term in normalized for term in ('exhaust', 'fail', 'retry')):
+        events.append('ledger_write_retry_exhausted')
+    parts = codes + [r'(HTTP[[:space:]]+|"status"[[:space:]]*:[[:space:]]*)' + n for n in http] + events
     if not parts:
         return None
     return "(^|[^[:alnum:]_])(" + "|".join(parts) + ")([^[:alnum:]_]|$)"
