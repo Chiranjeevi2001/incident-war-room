@@ -15,7 +15,7 @@ from uuid import uuid4, uuid5, NAMESPACE_URL
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from .models import (AnalystResult, CommanderResult, Event, EvidenceBatch, IncidentState, RankingBatch,
+from .models import (AnalystResult, CommanderResult, Event, EvidenceBatch, FollowupRoute, IncidentState, Plan, RankingBatch,
                      Report, RunbookResult, SkepticResult, TimelineBatch, Window)
 from .policy import expand_followup_window, validate_citations, validate_plan, validate_request
 from .guardrails import evidence_batches
@@ -280,6 +280,47 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         validate_request(state, policy)
         await guardrails.check(state.question)
         return {"status": "investigating"}
+
+    async def followup_route(state):
+        memory = state.incident_memory
+        plan = Plan.model_validate(memory['retrieval_plan'])
+        validate_plan(plan, policy)
+        summary = {key: memory.get(key) for key in ('report', 'hypotheses', 'skeptic_review', 'coverage', 'retrieval_warnings')}
+        await guardrails.check(json.dumps(summary, default=str))
+        route = await agent.invoke('followup_route', {'question': state.question, 'prior_questions': state.prior_questions,
+                                   'scope': plan.model_dump(mode='json'), 'findings': summary}, FollowupRoute)
+        if route.needs_investigation:
+            await guardrails.check(route.reason)
+        changed_scope = (state.incident_time is not None and not plan.window.start <= state.incident_time < plan.window.end) or (state.service_hint is not None and state.service_hint not in plan.services)
+        return {'followup_route': 'consent' if route.needs_investigation or changed_scope else 'answer', 'clarification_question': route.reason[:500]}
+
+    async def followup_consent(state):
+        answer = interrupt({'type': 'followup_consent', 'question': (state.clarification_question or 'This needs another investigation.') + ' Run another investigation?',
+                            'reason': state.clarification_question})
+        if not isinstance(answer, dict) or answer.get('decision') not in {'yes', 'no'}:
+            raise ValueError('Invalid follow-up decision')
+        return {'followup_route': 'investigate' if answer['decision'] == 'yes' else 'answer'}
+
+    async def followup_answer(state):
+        memory = state.incident_memory
+        plan = Plan.model_validate(memory['retrieval_plan'])
+        validate_plan(plan, policy)
+        ids = list(dict.fromkeys(event['event_id'] for event in memory.get('timeline') or []))
+        events = await evidence.resolve(state.dataset_id, ids, plan, policy)
+        if set(ids) != {event.event_id for event in events} or any(event.dataset_id != state.dataset_id or event.service not in policy.services or not plan.window.start <= event.timestamp < plan.window.end for event in events):
+            raise PermissionError('Prior incident evidence is unavailable or outside scope')
+        for batch in evidence_batches(events):
+            await guardrails.check(batch)
+        timeline, omitted = model_evidence(events, budget=5000)
+        context = {key: memory.get(key) for key in ('report', 'hypotheses', 'skeptic_review', 'runbook', 'review', 'coverage', 'retrieval_warnings')}
+        await guardrails.check(json.dumps(context, default=str))
+        report = await agent.invoke('followup_answer', {'question':state.question, 'prior_questions':state.prior_questions,
+            'scope':plan.model_dump(mode='json'), 'findings':context, 'timeline':timeline, 'omitted_events':omitted}, Report)
+        if not set(report.cited_event_ids) <= {event['event_id'] for event in timeline}:
+            raise ValueError('Follow-up cites unknown evidence')
+        await guardrails.check(report.text)
+        return {'report':report, 'report_id':str(uuid4()), 'timeline':events, 'retrieval_plan':plan,
+                'coverage':memory.get('coverage') or 'unknown', 'retrieval_warnings':memory.get('retrieval_warnings') or [], 'answer_kind':'context', 'status':'completed'}
 
     async def commander(state):
         validate_request(state, policy)
@@ -609,10 +650,13 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
                                   "reviewed_at": datetime.now(timezone.utc).isoformat()}, "status": "completed"}
 
     g = StateGraph(IncidentState)
-    for name, fn in [("guard", guard), ("commander", commander), ("clarify", clarify), ("retrieve", retrieve), ("rank", rank), ("timeline", timeline), ("analyst", analyst), ("skeptic", skeptic), ("retry", retry), ("runbook", runbook), ("review", review), ("gap", gap), ("draft", draft), ("scribe", scribe), ("report_review", report_review)]:
+    for name, fn in [("guard", guard), ("followup_route", followup_route), ("followup_consent", followup_consent), ("followup_answer", followup_answer), ("commander", commander), ("clarify", clarify), ("retrieve", retrieve), ("rank", rank), ("timeline", timeline), ("analyst", analyst), ("skeptic", skeptic), ("retry", retry), ("runbook", runbook), ("review", review), ("gap", gap), ("draft", draft), ("scribe", scribe), ("report_review", report_review)]:
         g.add_node(name, instrument_node(name, fn, on_progress))
     g.add_edge(START, "guard")
-    g.add_edge("guard", "commander")
+    g.add_conditional_edges("guard", lambda s: "followup_route" if s.incident_memory else "commander")
+    g.add_conditional_edges("followup_route", lambda s: "followup_consent" if s.followup_route == 'consent' else "followup_answer")
+    g.add_conditional_edges("followup_consent", lambda s: "commander" if s.followup_route == 'investigate' else "followup_answer")
+    g.add_edge("followup_answer", END)
     g.add_conditional_edges("commander", lambda s: "clarify" if s.status == "clarification_needed" else "retrieve")
     g.add_edge("clarify", "commander")
     for first, second in [("retrieve", "rank"), ("rank", "timeline"), ("timeline", "analyst"), ("analyst", "skeptic"), ("retry", "commander")]:

@@ -45,6 +45,35 @@ class IntegratedGraphTests(unittest.IsolatedAsyncioTestCase):
         self.processing = SharedProcessing(self.evidence)
         self.plan = Plan(window=Window.model_validate(WINDOW.model_dump()), services=["fraud-svc", "deploy-svc"], search_query="fraud pool config")
 
+    async def test_followup_uses_saved_evidence_and_no_declines_search(self):
+        found = await self.evidence.search('D', self.plan, self.policy)
+        ranked = await self.processing.rank('fraud pool change', found.chunks, self.plan, self.policy)
+        events = (await self.processing.timeline('D', ranked.chunks, ranked.groups, self.plan, self.policy)).events
+        self.assertTrue(events)
+        calls = []
+        class FollowupAgent:
+            async def invoke(self, role, payload, model):
+                calls.append(role)
+                if role == 'followup_route':
+                    return model.model_validate({'needs_investigation':True, 'reason':'The requested period was not searched.'})
+                if role == 'followup_answer':
+                    return model.model_validate({'text':'The earlier evidence is limited.', 'cited_event_ids':[payload['timeline'][0]['event_id']]})
+                raise AssertionError('Unexpected investigation call: ' + role)
+        app = Investigator(agent=FollowupAgent(), guardrails=Guard(), evidence=self.evidence,
+                           processing=self.processing, policy=self.policy, checkpointer=InMemorySaver())
+        memory = {'retrieval_plan':self.plan.model_dump(mode='json'), 'timeline':[e.model_dump(mode='json') for e in events],
+                  'report':{'text':'Earlier findings', 'cited_event_ids':[events[0].event_id]}}
+        request = IncidentState(incident_id='followup', owner_id='engineer', dataset_id='D', environment='demo',
+                                question='What happened later?', incident_memory=memory)
+        thread, _ = await app.start(request)
+        snapshot = await app.graph.aget_state({'configurable':{'thread_id':thread}})
+        self.assertEqual(snapshot.interrupts[0].value['type'], 'followup_consent')
+        await app.resume(thread, {'decision':'no'})
+        snapshot = await app.graph.aget_state({'configurable':{'thread_id':thread}})
+        self.assertEqual(snapshot.values['status'], 'completed')
+        self.assertEqual(snapshot.values['answer_kind'], 'context')
+        self.assertEqual(calls, ['followup_route', 'followup_answer'])
+
     async def test_shared_retriever_and_timeline_preserve_source_fields(self):
         found = await self.evidence.search("D", self.plan, self.policy)
         chunks = found.chunks

@@ -151,6 +151,7 @@ class IncidentState(BaseModel):
     prior_human_decisions: list[PriorDecision] = Field(default_factory=list, max_length=6)
     incident_memory: dict[str, Any] | None = None
     followup_route: str | None = None
+    answer_kind: str | None = None
     incident_time: AwareDatetime | None = None
     timezone: str | None = None
     service_hint: str | None = None

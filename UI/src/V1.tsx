@@ -26,8 +26,8 @@ function Weave(){return <svg viewBox="0 0 176 82" fill="none" aria-hidden="true"
 function AnswerText({text}:{text:string}){const split=text.match(/^(.+?[.!?])(?:\s+|$)([\s\S]*)$/);return <p className="answer-text"><strong className="answer-lead">{split?split[1]:text}</strong>{split?.[2]&&<> {split[2]}</>}</p>}
 const nice=(s:string)=>s?.replace(/_/g,' ') || '';
 const clock=(value:string)=>{const date=new Date(value);return Number.isNaN(date.getTime())?'—':date.toLocaleTimeString('en-GB', {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})};
-const labels:Record<string,string>={clarification:'More detail needed',remediation_review:'Review suggested runbook',runbook_gap:'No matching runbook found',runbook_publication:'Publish proposed runbook?',report_review:'Review the report',confirm_report_edit:'Confirm report edit'};
-const choices:Record<string,Array<[string,string]>>={clarification:[['submit','Submit']],remediation_review:[['approved','Approve'],['rejected','Reject'],['changes_requested','Request changes']],runbook_gap:[['provide','Submit solution'],['skip','Skip']],runbook_publication:[['approve','Approve'],['reject','Reject']],report_review:[['approve','Approve report'],['reject','Reject'],['edit_and_approve','Edit and approve']],confirm_report_edit:[['confirm','Confirm'],['cancel','Cancel']]};
+const labels:Record<string,string>={followup_consent:'Investigate further?',clarification:'More detail needed',remediation_review:'Review suggested runbook',runbook_gap:'No matching runbook found',runbook_publication:'Publish proposed runbook?',report_review:'Review the report',confirm_report_edit:'Confirm report edit'};
+const choices:Record<string,Array<[string,string]>>={followup_consent:[['yes','Yes'],['no','No']],clarification:[['submit','Submit']],remediation_review:[['approved','Approve'],['rejected','Reject'],['changes_requested','Request changes']],runbook_gap:[['provide','Submit solution'],['skip','Skip']],runbook_publication:[['approve','Approve'],['reject','Reject']],report_review:[['approve','Approve report'],['reject','Reject'],['edit_and_approve','Edit and approve']],confirm_report_edit:[['confirm','Confirm'],['cancel','Cancel']]};
 const starters=[['Why did payments fail around 2 a.m.?','wave'],['Show the impact of the outage on customers.','bars'],['Trace a failed checkout across services.','branch']];
 function EvidenceView({events, cited, open, hasMore, loadMore}:{events:Json[];cited:string[];open:(id:string)=>void;hasMore:boolean;loadMore:()=>void}){
   const [tab,setTab]=useState('timeline'),[expanded,setExpanded]=useState(false),[traceKey,setTraceKey]=useState('');
@@ -130,6 +130,7 @@ function App(){
   function review(decision:string){
     if(!action||!record)return;const base={expected_revision:record.revision};let endpoint='',body:Json=base;
     switch(action.type){case 'clarification':endpoint='clarifications';body={...base,response};break;
+      case 'followup_consent':endpoint='followup-decisions';body={...base,decision};break;
       case 'remediation_review':endpoint='remediation-reviews';body={...base,proposal_id:action.proposal_id,decision,comment:response||null,confirmation_runbook_id:confirmation||null};break;
       case 'runbook_gap':endpoint='solutions';body={...base,action:decision,text:response||null};break;
       case 'runbook_publication':endpoint='runbook-publications';body={...base,decision};break;

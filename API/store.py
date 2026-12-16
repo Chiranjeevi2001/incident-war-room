@@ -305,7 +305,7 @@ class OracleStore:
                         return (json.loads(self._read(found[1])) | {"_replay":True}) if found[1] else {"_replay":True}
                     if int(record["revision"]) != expected_revision:
                         raise StoreError("REVISION_CONFLICT", "Investigation has changed; refresh before submitting")
-                    expected_status = {"clarification":"awaiting_clarification", "remediation_review":"awaiting_remediation_review", "runbook_gap":"awaiting_solution", "report_review":"awaiting_report_review", "confirm_report_edit":"awaiting_edit_confirmation", "runbook_publication":"awaiting_runbook_approval"}.get(route)
+                    expected_status = {"clarification":"awaiting_clarification", "remediation_review":"awaiting_remediation_review", "runbook_gap":"awaiting_solution", "report_review":"awaiting_report_review", "confirm_report_edit":"awaiting_edit_confirmation", "runbook_publication":"awaiting_runbook_approval", "followup_consent":"awaiting_followup_consent"}.get(route)
                     if record["status"] != expected_status:
                         raise StoreError("INVALID_STATE", "Investigation is not waiting for this action")
                     state = json.loads(record["state"]) if isinstance(record.get("state"), str) else record.get("state") or {}

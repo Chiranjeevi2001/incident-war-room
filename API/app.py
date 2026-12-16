@@ -28,7 +28,7 @@ from .store import OracleStore, StoreError
 
 logger = logging.getLogger("payloom.api")
 STAGES = {"guard":"Validating the request", "commander":"Planning the investigation", "retrieve":"Searching authorized evidence", "rank":"Ranking evidence", "timeline":"Building the incident timeline", "analyst":"Analyzing evidence", "skeptic":"Reviewing findings", "retry":"Planning a follow-up search", "runbook":"Checking applicable runbooks", "review":"Waiting for engineer review", "gap":"Preparing a solution review", "draft":"Requesting runbook publication approval", "scribe":"Preparing the report", "report_review":"Waiting for report review", "clarify":"Waiting for incident details"}
-INTERRUPT_STATUS = {"clarification":"awaiting_clarification", "remediation_review":"awaiting_remediation_review", "runbook_gap":"awaiting_solution", "report_review":"awaiting_report_review", "confirm_report_edit":"awaiting_edit_confirmation", "runbook_publication":"awaiting_runbook_approval"}
+INTERRUPT_STATUS = {"clarification":"awaiting_clarification", "remediation_review":"awaiting_remediation_review", "runbook_gap":"awaiting_solution", "report_review":"awaiting_report_review", "confirm_report_edit":"awaiting_edit_confirmation", "runbook_publication":"awaiting_runbook_approval", "followup_consent":"awaiting_followup_consent"}
 
 
 class StartRequest(BaseModel):
@@ -113,7 +113,7 @@ def safe_state(state):
             "skeptic_review":data.get("skeptic_review"), "remediation":data.get("runbook"),
             "review":data.get("review"), "solution":data.get("human_solution"),
             "runbook_draft":data.get("runbook_draft"), "report":data.get("report"),
-            "report_id":data.get("report_id"), "report_review":data.get("report_review"), "aggregate":data.get("aggregate"),
+            "report_id":data.get("report_id"), "report_review":data.get("report_review"), "aggregate":data.get("aggregate"), "answer_kind":data.get("answer_kind"),
             "timeline_event_ids":[event.get("event_id") for event in events]}
 
 
@@ -158,6 +158,7 @@ def current_action(snapshot):
         "runbook_publication": {"type", "runbook_id", "title", "procedure", "services", "message"},
         "report_review": {"type", "report_id", "report"},
         "confirm_report_edit": {"type", "report_id", "edited_text", "cited_event_ids", "warning"},
+        "followup_consent": {"type", "question", "reason"},
     }
     allowed = fields.get(prompt.get("type"))
     if not allowed:
@@ -287,6 +288,12 @@ def start_payload(st, row, investigation_id, principal):
     payload.update({"incident_id": investigation_id, "owner_id": principal,
                     "prior_questions": [turn["request"].get("question", "")[:1000] for turn in history[-4:-1]],
                     "prior_context_event_ids": list(dict.fromkeys(ids))[:30], 'prior_human_decisions':decisions[-6:]})
+    for turn in reversed(history[:-1]):
+        state = turn.get('state') or {}
+        if state.get('retrieval_plan') and state.get('report') and state.get('answer_kind') != 'context':
+            payload['incident_memory'] = {key: state.get(key) for key in
+                ('retrieval_plan', 'timeline', 'report', 'hypotheses', 'skeptic_review', 'runbook', 'review', 'coverage', 'retrieval_warnings')}
+            break
     return payload
 
 
@@ -735,6 +742,12 @@ def idempotency_header(value: str = Header(min_length=1, alias="Idempotency-Key"
 @app.post("/api/v1/investigations/{investigation_id}/clarifications", status_code=202)
 async def clarify(investigation_id: str, body: ClarificationBody, request: Request, idempotency_key: str = Header(min_length=1, alias="Idempotency-Key")):
     return await enqueue_action(request, investigation_id, "clarification", body, body.response, idempotency_key)
+
+@app.post("/api/v1/investigations/{investigation_id}/followup-decisions", status_code=202)
+async def followup_decision(investigation_id: str, body: PublicationBody, request: Request, idempotency_key: str = Header(min_length=1, alias="Idempotency-Key")):
+    if body.decision not in {"yes", "no"}:
+        raise HTTPException(422, detail={"code":"INVALID_DECISION", "message":"Decision must be yes or no"})
+    return await enqueue_action(request, investigation_id, "followup_consent", body, {"decision":body.decision}, idempotency_key)
 
 @app.post("/api/v1/investigations/{investigation_id}/remediation-reviews", status_code=202)
 async def remediation_review(investigation_id: str, body: RemediationBody, request: Request, idempotency_key: str = Header(min_length=1, alias="Idempotency-Key")):
