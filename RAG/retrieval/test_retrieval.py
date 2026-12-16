@@ -213,6 +213,11 @@ class ScopeAndSourceTests(unittest.TestCase):
         self.assertIsNone(code_pattern("payments around 2026"))
         self.assertIn("ORA-12541",code_pattern("ORA-12541 or HTTP 504"))
         self.assertNotIn("DROP",code_pattern("HTTP 504'); DROP TABLE x; --"))
+        self.assertIn('ledger_write_retry_exhausted', code_pattern('Find ledger_write_retry_exhausted records'))
+        self.assertIn('ledger_write_retry_exhausted', code_pattern('How many payments exhausted ledger retries during failover?'))
+        self.assertIn('primary_failover', code_pattern('What happened during failover?'))
+        self.assertIn('primary_available', code_pattern('What happened during failover?'))
+        self.assertIsNone(code_pattern('payments around 05:00'))
 
     def test_unknown_and_partial_coverage_are_not_empty_search_success(self):
         from .pipeline import _coverage

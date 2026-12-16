@@ -18,6 +18,8 @@ On startup, the API verifies that `PAYLOOM_DATASET_ID` is READY, derives permitt
 
 - `POST /api/v1/investigations` starts an investigation; `GET /api/v1/investigations` lists them.
 - `GET /api/v1/investigations/{id}` returns lifecycle state; `/evidence` returns paged timeline evidence; `/report` returns report and review state.
+- `POST /api/v1/investigations/{id}/turns` submits a follow-up. When the graph requests another investigation, `POST /api/v1/investigations/{id}/followup-decisions` accepts `expected_revision` and a `yes` or `no` decision with an `Idempotency-Key`.
+- `GET /api/v1/investigations/{id}/report.pdf?turn_id={turn_id}` downloads the selected investigation report with its authorized evidence. Omitting `turn_id` selects the latest investigation report.
 - `GET /api/v1/investigations/{id}/events` streams SSE events. Each event has an increasing `id`, a named type, and JSON data. `Last-Event-ID` resumes delivery; comment heartbeats keep idle connections open.
 - Clarifications, remediation reviews, runbook-gap solutions, runbook publication approval, report reviews and edited-report confirmation each have dedicated POST endpoints. Mutations require `Idempotency-Key` and `expected_revision`.
 

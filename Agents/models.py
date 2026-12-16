@@ -116,6 +116,8 @@ class SkepticResult(BaseModel):
     suggested_next_search: str | None = None
     supported_hypothesis_index: int | None = Field(default=None, ge=0, strict=True,
         description="Zero-based supported hypothesis index; required when more than one hypothesis exists.")
+    actionable_incident: bool = Field(default=False, strict=True,
+        description="True only when supported evidence establishes an incident requiring remediation; ordinary observations are false.")
 
 
 class RunbookResult(BaseModel):
@@ -126,6 +128,13 @@ class RunbookResult(BaseModel):
 class Report(BaseModel):
     text: str
     cited_event_ids: list[str] = Field(default_factory=list)
+
+
+class FollowupRoute(BaseModel):
+    needs_investigation: bool
+    reason: str = Field(min_length=1, max_length=500)
+    new_scope: bool = False
+    context_answer: Report | None = None
 
 
 class PriorDecision(BaseModel):
@@ -140,8 +149,17 @@ class IncidentState(BaseModel):
     dataset_id: str
     question: str = Field(min_length=1, max_length=8000)
     prior_questions: list[str] = Field(default_factory=list, max_length=3)
+    prior_answers: list[str] = Field(default_factory=list, max_length=3)
     prior_context_event_ids: list[str] = Field(default_factory=list, max_length=30)
     prior_human_decisions: list[PriorDecision] = Field(default_factory=list, max_length=6)
+    incident_memory: dict[str, Any] | None = None
+    followup_route: str | None = None
+    answer_kind: str | None = None
+    followup_new_scope: bool = False
+    followup_explicit_time: bool = False
+    followup_explicit_service: bool = False
+    followup_declined: bool = False
+    followup_draft: Report | None = None
     incident_time: AwareDatetime | None = None
     timezone: str | None = None
     service_hint: str | None = None
@@ -149,6 +167,7 @@ class IncidentState(BaseModel):
     clarification_question: str | None = None
     clarification_response: str | None = None
     retrieval_plan: Plan | None = None
+    search_retries: int = Field(default=0, ge=0, le=2)
     investigation_round: int = Field(default=0, ge=0, le=2)
     candidates: list[Chunk] = Field(default_factory=list)
     ranked_chunks: list[Chunk] = Field(default_factory=list)

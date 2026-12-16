@@ -69,6 +69,7 @@ class ApiProjectionTests(unittest.TestCase):
                "error_code":None, "thread_id":"private-thread"}
         result = public_record(row)
         self.assertEqual(result["stage"], "retrieve")
+        self.assertEqual(result["question"], "why")
         self.assertNotIn("thread_id", result)
 
     def test_accepted_action_is_not_shown_as_still_pending(self):
@@ -124,6 +125,13 @@ class QueueWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await recovery_decision(investigator, "t", pending))[0], "advanced")
         self.assertEqual((await recovery_decision(investigator, "t", {}))[0], "ambiguous")
 
+    async def test_stale_worker_scan_cannot_restart_completed_turn(self):
+        store = SimpleNamespace(get=lambda _: {'status':'completed'}, set_status=AsyncMock())
+        app = SimpleNamespace(state=SimpleNamespace(store=store, tasks={'i':object()}))
+        await run_record(app, 'i', recovering=True)
+        store.set_status.assert_not_called()
+        self.assertEqual(app.state.tasks, {})
+
     async def test_wakeup_during_drain_is_not_lost(self):
         wake = asyncio.Event()
         called = asyncio.Event()
@@ -131,9 +139,9 @@ class QueueWorkerTests(unittest.IsolatedAsyncioTestCase):
             count = 0
             def recoverable(self):
                 self.count += 1
-                return [{"id": "i"}] if self.count == 1 else []
+                return [{"id": "i", "request":{}}] if self.count == 1 else []
         store = Store()
-        app = SimpleNamespace(state=SimpleNamespace(store=store, worker_wake=wake))
+        app = SimpleNamespace(state=SimpleNamespace(store=store, worker_wake=wake, tasks={}))
         async def run(*args, **kwargs):
             wake.set()
             called.set()
@@ -147,6 +155,32 @@ class QueueWorkerTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self.assertGreaterEqual(store.count, 2)
+
+    async def test_followup_lane_runs_while_investigation_is_active(self):
+        wake = asyncio.Event()
+        running = set()
+        both_started = asyncio.Event()
+        release = asyncio.Event()
+        class Store:
+            def recoverable(self):
+                return [{'id':'initial','request':{}}, {'id':'followup','request':{'followup_explicit_time':False}}]
+        app = SimpleNamespace(state=SimpleNamespace(store=Store(), worker_wake=wake, tasks={}))
+        async def run(app, investigation_id, recovering=False):
+            running.add(investigation_id)
+            if len(running) == 2:
+                both_started.set()
+            await release.wait()
+        with patch('API.app.run_record', side_effect=run):
+            worker = asyncio.create_task(queue_worker(app))
+            await asyncio.wait_for(both_started.wait(), 1)
+            self.assertEqual(running, {'initial','followup'})
+            wake.set()
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(app.state.tasks), 2)
+            release.set()
+            await asyncio.gather(*app.state.tasks.values())
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
 
 class ApiRouteTests(unittest.TestCase):
@@ -202,6 +236,34 @@ class ApiRouteTests(unittest.TestCase):
         self.assertFalse(api_app.state.store.created)
         api_app.state.investigator.guardrails.check.assert_not_awaited()
 
+    def test_credential_value_never_reaches_storage_or_guardrails(self):
+        response = self.client.post('/api/v1/investigations', headers={'Idempotency-Key':'planted-value'},
+                                    json={'dataset_id':'D','question':'Why did token=synthetic-marker fail?'})
+        self.assertEqual(response.status_code, 422)
+        self.assertFalse(api_app.state.store.created)
+        api_app.state.investigator.guardrails.check.assert_not_awaited()
+
+    def test_validation_authentication_failure_explains_next_step_without_service_details(self):
+        from oci.exceptions import ServiceError
+        api_app.state.investigator.guardrails.check.side_effect = ServiceError(401, 'NotAuthenticated', {}, 'private service detail')
+        with self.assertLogs('payloom.api', level='WARNING') as logs:
+            response = self.client.post('/api/v1/investigations', headers={'Idempotency-Key':'expired-session'},
+                                        json={'dataset_id':'D','question':'What happened?'})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn('OCI session authentication failed', response.json()['error']['message'])
+        self.assertIn('not submitted', response.json()['error']['message'])
+        self.assertNotIn('private service detail', response.text + ' '.join(logs.output))
+        self.assertFalse(api_app.state.store.created)
+
+    def test_validation_unavailable_does_not_blame_the_question(self):
+        api_app.state.investigator.guardrails.check.side_effect = RuntimeError('private internal details')
+        response = self.client.post('/api/v1/investigations', headers={'Idempotency-Key':'validation-down'},
+                                    json={'dataset_id':'D','question':'What happened?'})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn('content validation is unavailable', response.json()['error']['message'])
+        self.assertIn('not submitted', response.json()['error']['message'])
+        self.assertNotIn('private internal details', response.text)
+
     def test_idempotent_replay_does_not_depend_on_guardrail_availability(self):
         api_app.state.store.replay = {"investigation_id":"inv-1", "status":"queued", "revision":2}
         api_app.state.investigator.guardrails.check.side_effect = RuntimeError('offline')
@@ -247,10 +309,27 @@ class ApiRouteTests(unittest.TestCase):
         self.assertEqual(response.json()['item']['message'], 'source')
         self.assertEqual(self.client.get('/api/v1/investigations/inv-1/evidence/other').status_code, 404)
         old_state = json.loads(api_app.state.store.row['state'])
-        api_app.state.store.turns = lambda _: [{'turn_id':'old', 'state':old_state}]
+        api_app.state.store.turns = lambda _, turn_id: [{'turn_id':'old', 'state':old_state}] if turn_id=='old' else []
         api_app.state.store.row['state'] = '{}'
         self.assertEqual(self.client.get('/api/v1/investigations/inv-1/evidence/E1?turn_id=old').status_code, 200)
         self.assertEqual(self.client.get('/api/v1/investigations/inv-1/evidence/E1?turn_id=other').status_code, 404)
+
+    def test_pdf_download_uses_selected_turn_and_reauthorizes_evidence(self):
+        from Agents.models import Event
+        plan = {'window':{'start':'2026-12-15T01:45:00+05:30','end':'2026-12-15T02:15:00+05:30'},'services':['payments-svc'],'search_query':'payment'}
+        event = Event(dataset_id='D', event_id='E1', timestamp='2026-12-15T02:00:00+05:30', service='payments-svc',
+                      level='ERROR', message='source', source_ref={'object_key':'sample.jsonl','line_number':1})
+        state = {'report':{'text':'Finding', 'cited_event_ids':['E1']}, 'timeline':[{'event_id':'E1'}], 'retrieval_plan':plan}
+        api_app.state.store.turns = lambda _: [{'turn_id':'original','sequence':1,'status':'completed','request':{'question':'Why?'},'state':state}]
+        api_app.state.evidence_pool = object()
+        api_app.state.investigator.evidence = SimpleNamespace(resolve=AsyncMock(return_value=[event]))
+        response = self.client.get('/api/v1/investigations/inv-1/report.pdf?turn_id=original')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['content-type'], 'application/pdf')
+        self.assertTrue(response.content.startswith(b'%PDF'))
+        self.assertEqual(self.client.get('/api/v1/investigations/inv-1/report.pdf?turn_id=missing').status_code, 404)
+        api_app.state.investigator.evidence.resolve.return_value = []
+        self.assertEqual(self.client.get('/api/v1/investigations/inv-1/report.pdf?turn_id=original').status_code, 503)
 
     def test_sse_replays_named_safe_events_and_event_ids(self):
         with self.client.stream("GET", "/api/v1/investigations/inv-1/events") as response:

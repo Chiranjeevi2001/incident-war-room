@@ -23,7 +23,7 @@ class OracleRecoveryMatrix(unittest.IsolatedAsyncioTestCase):
         threads=[]
         try:
             await saver.setup()
-            for kind in ('clarification','remediation_review','runbook_gap','runbook_publication','report_review','confirm_report_edit'):
+            for kind in ('clarification','remediation_review','runbook_gap','runbook_publication','report_review','confirm_report_edit','followup_consent'):
                 with self.subTest(kind=kind):
                     def node(state):
                         interrupt({'type':kind,'question':'test'})

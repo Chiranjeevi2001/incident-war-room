@@ -23,6 +23,15 @@ class GuardrailsTests(unittest.IsolatedAsyncioTestCase):
                 reject_secret_exfiltration(text)
         reject_secret_exfiltration('How do we rotate an expired API key?')
 
+    async def test_credential_shaped_values_are_rejected_locally(self):
+        from Agents.guardrails import reject_secret_exfiltration
+        for text in ('token=synthetic-marker', 'Authorization: Bearer synthetic-marker',
+                     'sk_test_synthetic-marker', 'password: synthetic-marker'):
+            with self.subTest(text=text), self.assertRaises(GuardrailRejected):
+                reject_secret_exfiltration(text)
+        reject_secret_exfiltration('token=[REDACTED]')
+        reject_secret_exfiltration('Why did payments fail on 2026-12-15 at 02:00?')
+
     async def test_clean_response_is_allowed(self):
         client = Mock()
         client.apply_guardrails.return_value = response()

@@ -1,4 +1,6 @@
 import json
+import asyncio
+import time
 import unittest
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -7,10 +9,40 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from Agents.models import Chunk, Event, EvidenceBatch, IncidentState, RankingBatch, TimelineBatch, Window
 from Agents.ports import AccessPolicy
 from Agents.service import Investigator
-from Agents.graph import model_evidence, safe_sampled_count, safe_sampled_absence, aggregate_target, measured_changes, include_relevant_measurements
+from Agents.graph import model_evidence, safe_sampled_count, safe_sampled_absence, aggregate_target, measured_changes, include_relevant_measurements, include_preceding_configuration
+
+
+class ProgressResponsivenessTest(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_progress_storage_does_not_block_the_event_loop(self):
+        from Agents.graph import instrument_node
+        events = []
+        def progress(node, status, state):
+            time.sleep(0.1)
+            events.append(status)
+        async def node(state):
+            return state
+        task = asyncio.create_task(instrument_node('test', node, progress)({}))
+        started = time.monotonic()
+        await asyncio.sleep(0.02)
+        self.assertLess(time.monotonic() - started, 0.08)
+        await task
+        self.assertEqual(events, ['started', 'completed'])
 
 
 class ModelEvidenceTest(unittest.TestCase):
+    def test_preceding_configuration_requires_cited_later_failure_in_target_service(self):
+        from Agents.models import Report
+        change = {'event_id':'change', 'service':'deploy-svc', 'fields':{'target':'fraud-svc', 'setting':'db_pool_max', 'previous':50, 'current':5}}
+        failure = {'event_id':'failure', 'service':'fraud-svc', 'level':'ERROR', 'fields':{}}
+        report = Report(text='The pool failed.', cited_event_ids=['failure'])
+        result = include_preceding_configuration([change, failure], report)
+        self.assertIn('from 50 to 5', result.text)
+        self.assertIn('causal role is not established', result.text)
+        self.assertEqual(result.cited_event_ids, ['failure', 'change'])
+        self.assertIs(include_preceding_configuration([failure, change], report), report)
+        self.assertIs(include_preceding_configuration([change, {**failure, 'service':'other'}], report), report)
+        self.assertEqual(include_preceding_configuration([change, failure], Report(text='No citation', cited_event_ids=[])).text, 'No citation')
+
     def test_sampled_search_cannot_prove_absence(self):
         from Agents.models import Report
         report=Report(text='The ledger did not miss entries.',cited_event_ids=['e'])
@@ -105,7 +137,7 @@ class Agent:
             "commander": {"resolved_incident_time": "2026-12-14T20:30:00Z" if payload.get("clarification") else None,
                           "plan": {"window": {"start": "2026-12-14T20:15:00Z", "end": "2026-12-14T20:45:00Z"}, "services": ["fraud-svc"], "search_query": "pool"}},
             "analyst": {"hypotheses": [{"summary": "Pool exhaustion", "supporting_event_ids": ["event-1"], "confidence": "medium", "confidence_reason": "Evidence found"}]},
-            "skeptic": {"verdict": "supported", "reason": "Event supports hypothesis"},
+            "skeptic": {"verdict": "supported", "reason": "Event supports hypothesis", "actionable_incident": True},
             "runbook": {"runbook_id": "RB-07", "reason": "Config change"},
             "scribe": {"text": "Pool exhaustion was found.", "cited_event_ids": ["event-1"]},
         }
@@ -134,6 +166,63 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         allowed = [("Agents.models", name) for name in ("Window", "Plan", "Chunk", "Event", "Hypothesis", "SkepticResult", "Report")]
         saver = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=allowed))
         self.app = Investigator(agent=Agent(), guardrails=Guard(), evidence=Evidence(), processing=Processing(), policy=policy, checkpointer=saver)
+
+    async def test_supported_observation_does_not_request_remediation(self):
+        class ObservationAgent(Agent):
+            async def invoke(self, role, payload, model):
+                if role == 'skeptic':
+                    return model.model_validate({'verdict': 'supported', 'reason': 'Observed records', 'actionable_incident': False})
+                if role == 'runbook':
+                    raise AssertionError('A supported observation must not select a runbook')
+                return await super().invoke(role, payload, model)
+        self.app.graph = __import__('Agents.graph', fromlist=['build_graph']).build_graph(
+            agent=ObservationAgent(), guardrails=Guard(), evidence=Evidence(), processing=Processing(),
+            policy=self.app.policy, checkpointer=self.app.graph.checkpointer)
+        request = IncidentState(incident_id='observation', owner_id='user', dataset_id='data', environment='demo',
+                                question='What do the selected records show?', incident_time='2026-12-14T20:30:00Z')
+        thread, _ = await self.app.start(request)
+        snapshot = await self.app.graph.aget_state({'configurable': {'thread_id': thread}})
+        self.assertEqual(snapshot.interrupts[0].value['type'], 'report_review')
+
+    async def test_insufficient_evidence_preserves_normal_source_observation(self):
+        class NormalAgent(Agent):
+            async def invoke(self, role, payload, model):
+                if role == 'analyst':
+                    return model.model_validate({'hypotheses': []})
+                if role == 'skeptic':
+                    return model.model_validate({'verdict': 'insufficient_evidence', 'reason': 'Sample only'})
+                if role == 'scribe':
+                    return model.model_validate({'text': 'Every payment succeeded.', 'cited_event_ids': ['event-1']})
+                return await super().invoke(role, payload, model)
+        class NormalEvidence(Evidence):
+            async def resolve(self, dataset, ids, plan, policy):
+                event = Event(dataset_id=dataset, event_id='event-1', timestamp='2026-12-14T20:35:00Z',
+                              service='fraud-svc', level='INFO', message='Payment completed successfully',
+                              source_ref={'line_number': 1})
+                return [event] if 'event-1' in ids else []
+        self.app.graph = __import__('Agents.graph', fromlist=['build_graph']).build_graph(
+            agent=NormalAgent(), guardrails=Guard(), evidence=NormalEvidence(), processing=Processing(),
+            policy=self.app.policy, checkpointer=self.app.graph.checkpointer)
+        request = IncidentState(incident_id='normal', owner_id='user', dataset_id='data', environment='demo',
+                                question='Did payments fail?', incident_time='2026-12-14T20:30:00Z')
+        thread, _ = await self.app.start(request)
+        snapshot = await self.app.graph.aget_state({'configurable': {'thread_id': thread}})
+        report = snapshot.values['report']
+        self.assertIn('Payment completed successfully', report.text)
+        self.assertIn('sample', report.text)
+        self.assertNotIn('Every payment succeeded', report.text)
+        self.assertNotIn('pool exhausted', report.text)
+        self.assertEqual(report.cited_event_ids, ['event-1'])
+        await self.app.resume(thread, {'report_id': snapshot.values['report_id'], 'decision': 'approve'})
+        restored = await self.app.graph.aget_state({'configurable': {'thread_id': thread}})
+        self.assertEqual(restored.values['report'].cited_event_ids, ['event-1'])
+        followup = request.model_copy(update={'incident_id': 'normal-followup',
+            'question': 'What do the selected payment records show?', 'prior_context_event_ids': ['event-1']})
+        followup_thread, _ = await self.app.start(followup)
+        followup_state = await self.app.graph.aget_state({'configurable': {'thread_id': followup_thread}})
+        self.assertIn('Payment completed successfully', followup_state.values['report'].text)
+        self.assertIn('sample', followup_state.values['report'].text)
+        self.assertEqual(followup_state.values['report'].cited_event_ids, ['event-1'])
 
     async def test_followup_re_resolves_context_evidence_before_analysis(self):
         class ContextEvidence(Evidence):
@@ -177,8 +266,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         thread,_=await app.start(request)
         config={'configurable':{'thread_id':thread}}
         snapshot=await app.graph.aget_state(config)
-        await app.resume(thread,{'proposal_id':snapshot.values['proposal_id'],'decision':'approved'})
-        snapshot=await app.graph.aget_state(config)
+        self.assertEqual(snapshot.interrupts[0].value['type'], 'report_review')
         self.assertIn('312',snapshot.values['report'].text)
         self.assertEqual(snapshot.values['aggregate']['value'],312)
 
@@ -224,6 +312,17 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         after = await self.app.graph.aget_state(config)
         self.assertEqual(before.config["configurable"]["checkpoint_id"], after.config["configurable"]["checkpoint_id"])
         self.assertEqual(after.interrupts[0].value["type"], "clarification")
+
+    async def test_credential_value_in_resume_is_not_checkpointed(self):
+        from Agents.guardrails import GuardrailRejected
+        state = IncidentState(incident_id="INC-marker", owner_id="user", dataset_id="data", question="Why?", environment="demo")
+        thread, _ = await self.app.start(state)
+        config = {"configurable": {"thread_id": thread}}
+        before = await self.app.graph.aget_state(config)
+        with self.assertRaises(GuardrailRejected):
+            await self.app.resume(thread, "token=synthetic-marker")
+        after = await self.app.graph.aget_state(config)
+        self.assertEqual(before.config["configurable"]["checkpoint_id"], after.config["configurable"]["checkpoint_id"])
 
     async def test_unexpected_review_field_is_not_checkpointed(self):
         state = IncidentState(incident_id="INC-extra", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
@@ -558,7 +657,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
                     return model.model_validate({"hypotheses": [{"summary": name, "supporting_event_ids": ["event-1"],
                         "confidence": "medium", "confidence_reason": "Evidence"} for name in ("First cause", "Selected cause")]})
                 if role == "skeptic":
-                    return model.model_validate({"verdict": "supported", "reason": "Selected second", "supported_hypothesis_index": 1})
+                    return model.model_validate({"verdict": "supported", "reason": "Selected second", "supported_hypothesis_index": 1, "actionable_incident": True})
                 if role == "runbook":
                     self.input = payload
                 return await super().invoke(role, payload, model)
@@ -628,7 +727,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.app.graph = __import__("Agents.graph", fromlist=["build_graph"]).build_graph(
             agent=agent, guardrails=Guard(), evidence=Evidence(), processing=Processing(),
             policy=self.app.policy, checkpointer=self.app.graph.checkpointer)
-        state = IncidentState(incident_id="INC-7", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
+        state = IncidentState(incident_id="INC-7", search_retries=2, owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
         thread, _ = await self.app.start(state)
         snapshot = await self.app.graph.aget_state({"configurable": {"thread_id": thread}})
         self.assertEqual(agent.analyses, 3)
@@ -692,7 +791,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.app.graph = __import__("Agents.graph", fromlist=["build_graph"]).build_graph(
             agent=agent, guardrails=Guard(), evidence=source, processing=RoundProcessing(),
             policy=self.app.policy, checkpointer=self.app.graph.checkpointer)
-        state = IncidentState(incident_id="INC-followup", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
+        state = IncidentState(search_retries=2, incident_id="INC-followup", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
         thread, _ = await self.app.start(state)
         snapshot = await self.app.graph.aget_state({"configurable": {"thread_id": thread}})
         self.assertEqual(agent.timelines, [{"event-1"}, {"event-1", "event-2"}])
@@ -719,7 +818,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.app.graph = __import__("Agents.graph", fromlist=["build_graph"]).build_graph(
             agent=RetryOnceAgent(), guardrails=Guard(), evidence=VanishingEvidence(), processing=Processing(),
             policy=self.app.policy, checkpointer=self.app.graph.checkpointer)
-        state = IncidentState(incident_id="INC-vanish", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
+        state = IncidentState(search_retries=2, incident_id="INC-vanish", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
         with self.assertRaisesRegex(PermissionError, "prior evidence"):
             await self.app.start(state)
 
@@ -790,12 +889,14 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_edited_report_returns_to_review(self):
         thread, config, snapshot = await self.report_review_snapshot()
         report_id = snapshot.values["report_id"]
+        original_text = snapshot.values["report"].text
+        self.assertIn('search returns a sample', original_text)
         await self.app.resume(thread, {"report_id": report_id, "decision": "edit_and_approve", "edited_text": "New wording"})
         await self.app.resume(thread, {"report_id": report_id, "decision": "cancel"})
         snapshot = await self.app.graph.aget_state(config)
         self.assertEqual(snapshot.interrupts[0].value["type"], "report_review")
         self.assertEqual(snapshot.values["report_id"], report_id)
-        self.assertEqual(snapshot.values["report"].text, "Pool exhaustion was found.")
+        self.assertEqual(snapshot.values["report"].text, original_text)
 
     async def test_edited_report_rejects_unknown_citations_before_checkpoint(self):
         thread, config, snapshot = await self.report_review_snapshot()

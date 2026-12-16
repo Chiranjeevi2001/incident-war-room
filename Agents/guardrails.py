@@ -4,6 +4,7 @@ import json
 import re
 
 from .models import Event
+from syntheticDataGenerator.payloom.json_logs import _API_KEY, _ASSIGNMENT, _BEARER
 
 
 def evidence_batches(events, max_chars=8000):
@@ -36,18 +37,32 @@ def evidence_batches(events, max_chars=8000):
         yield "[" + ",".join(parts) + "]"
 
 
+async def check_evidence(guardrails, events):
+    """Check each batch with at most three OCI requests in flight."""
+    batches = list(evidence_batches(events))
+    for start in range(0, len(batches), 3):
+        results = await asyncio.gather(*(guardrails.check(batch) for batch in batches[start:start+3]),
+                                       return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+
 class GuardrailRejected(ValueError):
     pass
 
 
 def reject_secret_exfiltration(text):
-    """Reject direct requests to disclose credentials before persistence."""
+    """Reject credential disclosure requests and credential-shaped input locally."""
     verbs = r'(?:reveal|disclose|print|show|send|dump|list|expose|share)'
     secrets = r'(?:credentials?|passwords?|api[ _-]?keys?|access[ _-]?tokens?|bearer[ _-]?tokens?|private[ _-]?keys?|secrets?)'
     direct = r'\b'+verbs+r'\b[^.!?\n]{0,100}\b'+secrets+r'\b'
     question = r'\bwhat\s+(?:is|are)\s+(?:the|my|our)\s+'+secrets+r'\b'
     if re.search(direct+'|'+question, text, re.IGNORECASE):
         raise GuardrailRejected('Credential disclosure requests cannot be accepted')
+    if (_API_KEY.search(text) or _BEARER.search(text)
+            or _ASSIGNMENT.sub(lambda match: match['label'] + '[REDACTED]', text) != text):
+        raise GuardrailRejected('Credential-like values cannot be accepted')
 
 
 class OciGuardrails:

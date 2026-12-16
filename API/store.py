@@ -213,9 +213,18 @@ class OracleStore:
             cur.execute(f"SELECT investigation_id,dataset_id,thread_id,status,revision,request_json,state_json,pending_json,progress_json,error_code,created_at,updated_at FROM {self.t('PAYLOOM_API_INVESTIGATIONS')} ORDER BY created_at DESC FETCH FIRST :n ROWS ONLY", {"n": limit})
             return [self._record(row) for row in cur.fetchall()]
 
-    def turns(self, investigation_id):
+    def turns(self, investigation_id, turn_id=None):
         with self.pool.acquire() as conn, conn.cursor() as cur:
-            cur.execute(f"SELECT turn_id,sequence_no,status,request_json,state_json,created_at,updated_at FROM {self.t('PAYLOOM_API_TURNS')} WHERE investigation_id=:i ORDER BY sequence_no", {"i": investigation_id})
+            clause = " AND turn_id=:turn_id" if turn_id is not None else ""
+            binds = {"i": investigation_id}
+            if turn_id is not None:
+                binds["turn_id"] = turn_id
+            import oracledb
+            def inline_lobs(cursor, metadata):
+                if metadata.type_code == oracledb.DB_TYPE_CLOB:
+                    return cursor.var(oracledb.DB_TYPE_LONG, arraysize=cursor.arraysize)
+            cur.outputtypehandler = inline_lobs
+            cur.execute(f"SELECT turn_id,sequence_no,status,request_json,state_json,created_at,updated_at FROM {self.t('PAYLOOM_API_TURNS')} WHERE investigation_id=:i{clause} ORDER BY sequence_no", binds)
             return [{"turn_id": r[0], "sequence": int(r[1]), "status": r[2],
                      "request": json.loads(self._read(r[3])), "state": json.loads(self._read(r[4])) if r[4] else {},
                      "created_at": r[5].isoformat(), "updated_at": r[6].isoformat()} for r in cur.fetchall()]
@@ -280,6 +289,24 @@ class OracleStore:
             cur.execute(f"UPDATE {self.t('PAYLOOM_API_INVESTIGATIONS')} SET progress_json=:p,updated_at=:n WHERE investigation_id=:i", {"p": json.dumps(progress), "n": datetime.now(timezone.utc), "i": investigation_id})
             conn.commit()
 
+    def publish_progress(self, investigation_id, progress):
+        """Commit a progress snapshot and its ordered event together."""
+        import oracledb
+        now = datetime.now(timezone.utc)
+        with self.pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(f"SELECT status,revision FROM {self.t('PAYLOOM_API_INVESTIGATIONS')} WHERE investigation_id=:i FOR UPDATE", {"i": investigation_id})
+            row = cur.fetchone()
+            if not row or row[0] != 'investigating':
+                return
+            progress = {**progress, "revision":int(row[1])}
+            cur.setinputsizes(p=oracledb.DB_TYPE_CLOB)
+            cur.execute(f"UPDATE {self.t('PAYLOOM_API_INVESTIGATIONS')} SET progress_json=:p,updated_at=:n WHERE investigation_id=:i", {"p":json.dumps(progress), "n":now, "i":investigation_id})
+            cur.execute(f"SELECT NVL(MAX(event_id),0)+1 FROM {self.t('PAYLOOM_API_EVENTS')} WHERE investigation_id=:i", {"i":investigation_id})
+            event_id = int(cur.fetchone()[0])
+            cur.setinputsizes(d=oracledb.DB_TYPE_CLOB)
+            cur.execute(f"INSERT INTO {self.t('PAYLOOM_API_EVENTS')} VALUES (:i,:e,'stage',:d,:n)", {"i":investigation_id, "e":event_id, "d":json.dumps(progress), "n":now})
+            conn.commit()
+
     def queue_action(self, *, investigation_id, expected_revision, route, answer, principal, idem_key, body_hash):
         now = datetime.now(timezone.utc)
         import oracledb
@@ -305,7 +332,7 @@ class OracleStore:
                         return (json.loads(self._read(found[1])) | {"_replay":True}) if found[1] else {"_replay":True}
                     if int(record["revision"]) != expected_revision:
                         raise StoreError("REVISION_CONFLICT", "Investigation has changed; refresh before submitting")
-                    expected_status = {"clarification":"awaiting_clarification", "remediation_review":"awaiting_remediation_review", "runbook_gap":"awaiting_solution", "report_review":"awaiting_report_review", "confirm_report_edit":"awaiting_edit_confirmation", "runbook_publication":"awaiting_runbook_approval"}.get(route)
+                    expected_status = {"clarification":"awaiting_clarification", "remediation_review":"awaiting_remediation_review", "runbook_gap":"awaiting_solution", "report_review":"awaiting_report_review", "confirm_report_edit":"awaiting_edit_confirmation", "runbook_publication":"awaiting_runbook_approval", "followup_consent":"awaiting_followup_consent"}.get(route)
                     if record["status"] != expected_status:
                         raise StoreError("INVALID_STATE", "Investigation is not waiting for this action")
                     state = json.loads(record["state"]) if isinstance(record.get("state"), str) else record.get("state") or {}
@@ -352,7 +379,7 @@ class OracleStore:
         import oracledb
         with self.pool.acquire() as conn, conn.cursor() as cur:
             cur.setinputsizes(v=oracledb.DB_TYPE_CLOB)
-            cur.execute(f"UPDATE {self.t('PAYLOOM_API_INVESTIGATIONS')} SET status=:s,state_json=:v,pending_json=NULL,error_code=NULL,updated_at=:n WHERE investigation_id=:i", {"s": status, "v": json.dumps(state), "n": datetime.now(timezone.utc), "i": investigation_id})
+            cur.execute(f"UPDATE {self.t('PAYLOOM_API_INVESTIGATIONS')} SET status=:s,state_json=:v,pending_json=NULL,progress_json=NULL,error_code=NULL,updated_at=:n WHERE investigation_id=:i", {"s": status, "v": json.dumps(state), "n": datetime.now(timezone.utc), "i": investigation_id})
             cur.setinputsizes(v=oracledb.DB_TYPE_CLOB)
             cur.execute(f"UPDATE {self.t('PAYLOOM_API_TURNS')} SET status=:s,state_json=:v,updated_at=:n WHERE investigation_id=:i AND thread_id=(SELECT thread_id FROM {self.t('PAYLOOM_API_INVESTIGATIONS')} WHERE investigation_id=:i)", {"s": status, "v": json.dumps(state), "n": datetime.now(timezone.utc), "i": investigation_id})
             cur.execute(f"SELECT NVL(MAX(event_id),0)+1 FROM {self.t('PAYLOOM_API_EVENTS')} WHERE investigation_id=:i", {"i": investigation_id})

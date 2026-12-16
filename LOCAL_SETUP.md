@@ -23,6 +23,10 @@ Load the existing environment file into the server process and bind to loopback:
 
 Open `http://127.0.0.1:8000/`. The legacy SQLite demo remains available through its separate `API.local_chat` entry point; see `UI/README.md` for its commands.
 
+The V1 workspace uses the supplied PayLoom prototype's layout and connects to the investigation API. Saved chats, source details, follow-ups and review decisions come from the configured application schema. The timeline and measurement cards show only records returned by the authorized evidence search. The report dialog can be printed or saved as a PDF using the browser. Rebuild the UI after changing its sources; restart the backend to load Python changes.
+
+For OCI security-token profiles, the backend reads the current token file when signing requests, so an external session refresh can take effect without restarting the backend. If validation reports an authentication failure, check the configured OCI profile and refresh process; the text was not submitted. An unavailable validation service is separate from an investigation finding insufficient evidence.
+
 Run the offline Python suites with the generator package on the import path:
 
 ```sh

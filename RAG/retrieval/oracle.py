@@ -15,10 +15,21 @@ def utc(value):
 
 
 def code_pattern(query: str) -> str | None:
-    """Only explicit codes; a bare number such as a year is not an HTTP code."""
+    """Match explicit diagnostic codes and event identifiers, never arbitrary text."""
     codes = sorted(set(re.findall(r"\bORA-\d{5}\b", query.upper())))
     http = sorted(set(re.findall(r"\bHTTP\s+([1-5]\d{2})\b", query.upper())))
-    parts = codes + [r'(HTTP[[:space:]]+|"status"[[:space:]]*:[[:space:]]*)' + n for n in http]
+    # Exact event names such as ledger_write_retry_exhausted are common in
+    # incident follow-ups. Bound both count and length before building a regex.
+    events = sorted(set(re.findall(r'\b[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+){2,}\b', query)))[:8]
+    events = [event for event in events if len(event) <= 80]
+    # Map this documented incident vocabulary to its exact source event type.
+    # This adds a lexical candidate path alongside vector similarity.
+    normalized = re.sub(r'[^a-z0-9]+', ' ', query.lower())
+    if 'ledger' in normalized and 'retr' in normalized and any(term in normalized for term in ('exhaust', 'fail', 'retry')):
+        events.append('ledger_write_retry_exhausted')
+    if re.search(r'\bfailover\b', normalized):
+        events.extend(('primary_failover', 'primary_available'))
+    parts = codes + [r'(HTTP[[:space:]]+|"status"[[:space:]]*:[[:space:]]*)' + n for n in http] + events
     if not parts:
         return None
     return "(^|[^[:alnum:]_])(" + "|".join(parts) + ")([^[:alnum:]_]|$)"
@@ -186,6 +197,27 @@ class OracleEvidenceStore:
             events[event.event_id] = event
             memberships.setdefault(cid, []).append(event.event_id)
         return list(events.values()), memberships
+
+    def event_samples(self, dataset_id, services, window, event_types, per_type=24):
+        """Select bounded samples across the full time window by event type."""
+        if not 1 <= per_type <= 32 or not 1 <= len(event_types) <= 8:
+            raise ValueError("Invalid event sample limits")
+        event_type = "json_value(e.record_json, '$.fields.event' returning varchar2(128))"
+        sql = f"""
+            SELECT event_id FROM (
+                SELECT e.event_id,
+                    row_number() over (partition by {event_type} order by e.event_utc, e.event_id) AS ordinal,
+                    count(*) over (partition by {event_type}) AS total
+                FROM {self.table('PLP1_R_EVENTS')} e
+                WHERE e.dataset_id=:d AND e.service_name IN ({self.service_sql()})
+                  AND e.event_utc>=:start_utc AND e.event_utc<:end_utc
+                  AND {event_type} IN ({self.ids_sql('types')})
+            )
+            WHERE mod(ordinal - 1, greatest(1, ceil(total / :per_type))) = 0
+        """
+        bounds = dict(self.scope(dataset_id, services, window), types=json.dumps(event_types), per_type=per_type)
+        ids = [row[0] for row in self.read(sql, bounds)]
+        return self.events(dataset_id, ids, services, window)
 
     def events(self, dataset_id, event_ids, services, window):
         if not event_ids:

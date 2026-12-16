@@ -21,7 +21,7 @@ def review(state):
 
 class RecoveryCheckpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_resume_write_recovery_for_each_pause_type(self):
-        kinds = ('clarification', 'remediation_review', 'runbook_gap', 'runbook_publication', 'report_review', 'confirm_report_edit')
+        kinds = ('clarification', 'remediation_review', 'runbook_gap', 'runbook_publication', 'report_review', 'confirm_report_edit', 'followup_consent')
         for kind in kinds:
             with self.subTest(kind=kind):
                 def pause(state):
