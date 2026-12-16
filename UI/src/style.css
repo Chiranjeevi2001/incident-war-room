@@ -240,6 +240,26 @@ dialog h2 {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
+}
+.session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.resume-session {
+  background: white;
+  color: #24583e;
+  border: 1px solid #b8c9b8;
+  border-radius: 8px;
+  padding: 9px 14px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.resume-title {
+  display: block;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
 }
 small {
   font-size: 12px;
@@ -690,12 +710,6 @@ dialog pre {
   font-size: 12px;
   font-weight: 700;
 }
-.finding-label span {
-  height: 7px;
-  width: 7px;
-  transform: rotate(45deg);
-  background: #af6739;
-}
 .finding-card h3 {
   font-size: clamp(19px, 2vw, 25px);
   letter-spacing: -0.045em;
@@ -717,20 +731,31 @@ dialog pre {
   line-height: 1.4;
   padding: 1px 4px;
 }
-.correlated {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-  color: #715c48;
+.trace-control, .trace-caption, .cited-traces {
+  color: #486151;
   font-size: 12px;
-  margin-top: 9px;
 }
-.dashed-link {
-  width: 22px;
-  flex: none;
-  align-self: center;
-  border-top: 2px dashed #b88357;
+.trace-control, .finding-label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.trace-id {
+  border: 1px solid #cdd7c9;
+  border-radius: 4px;
+  background: #f4f7f1;
+  color: #2f503d;
+  padding: 2px 6px;
+  overflow-wrap: anywhere;
 }
+.trace-id:hover, .trace-id:focus-visible { text-decoration: underline; }
+.failure-steps { list-style: none; padding: 0; margin: 14px 0; }
+.failure-steps li { display: grid; grid-template-columns: 88px 1fr; gap: 7px; margin: 8px 0; }
+.failure-steps time { color: #526359; font: 11px/1.7 monospace; }
+.failure-steps strong { font-size: 13px; }
+.failure-steps span { font: 11px monospace; color: #55675d; margin-left: 8px; }
+.failure-steps li p, .change-context p { font-size: 13px; line-height: 1.5; }
+.change-context { border-top: 1px solid #e6d9c6; padding-top: 10px; }
+.change-context h4 { color: #794727; font-size: 14px; margin: 0 0 5px; }
+.finding-card .trace-caption, .response-card .trace-caption, .cited-traces { margin: 8px 0 0; font-size: 12px; }
+.cited-traces ul { list-style: none; padding: 0; }
+.cited-traces li { margin: 5px 0; }
 .trace-card {
   padding: 14px 16px 16px;
 }
@@ -886,7 +911,7 @@ dialog pre {
   align-items: center;
   flex-wrap: wrap;
   gap: 5px 12px;
-  margin-top: 8px;
+  margin: 0 0 10px;
   font-variant-numeric: tabular-nums;
 }
 .run-metrics b {
@@ -952,7 +977,5 @@ dialog pre {
     max-width: 100%;
     overflow-wrap: anywhere;
   }
-  .correlated {
-    align-items: start;
-  }
+  .failure-steps span { display: block; margin: 2px 0; }
 }

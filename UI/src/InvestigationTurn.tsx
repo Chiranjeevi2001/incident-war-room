@@ -49,7 +49,7 @@ function Cite({ event, inspect }: { event: Source; inspect: Inspect }) {
   );
 }
 
-function Answer({ turn, inspect }: { turn: Turn; inspect: Inspect }) {
+export function Answer({ turn, inspect }: { turn: Turn; inspect: Inspect }) {
   const sources = new Map(turn.timeline.map((row) => [row.id, row]));
   return (
     <p className="answer-text">
@@ -111,7 +111,7 @@ function Activity({ turn }: { turn: Turn }) {
         <span className="activity-icon" aria-hidden="true">
           {active ? "◌" : turn.status === "failed" ? "!" : "✓"}
         </span>
-        Investigation activity{" "}
+        Investigation steps{" "}
         <span className="activity-count">
           {turn.activity.length}{" "}
           {turn.activity.length === 1 ? "update" : "updates"}
@@ -174,16 +174,17 @@ function Trace({
     <section className="trace-card" aria-label="Service trace">
       <div className="trace-heading">
         <div>
-          <h3>Service trace</h3>
+          <h3>Request path across services</h3>
           <span>
             {services.size} services · {group.events.length} events in time
             order · IST
           </span>
         </div>
+        <label className="trace-control">Trace ID
         {incident.groups.length > 1 ? (
           <select
             value={keyFor(group)}
-            aria-label="Select payment trace"
+            aria-label="Select trace ID"
             onChange={(e) => setChosen(e.target.value)}
           >
             {incident.groups.map((g) => (
@@ -195,11 +196,12 @@ function Trace({
         ) : (
           <code title="Shared trace ID">{group.traceId}</code>
         )}
+        </label>
       </div>
       <div className="trace-viewport">
         <ol className="trace-nodes">
           {group.events.map((e) => {
-            const isFailure = incident.trigger?.failure.event_id === e.event_id;
+            const isFailure = incident.trigger?.failure === e;
             const tone = isFailure
               ? "mechanism"
               : e.level === "ERROR"
@@ -238,7 +240,29 @@ function Trace({
   );
 }
 
-function Trigger({
+function TraceId({ event, inspect }: { event: Source; inspect: Inspect }) {
+  return (
+    <button className="trace-id" onClick={() => inspect(event)}
+      aria-label={`Open source for trace ID ${event.trace_id}, citation ${event.id}`}>
+      <code>{event.trace_id}</code>
+    </button>
+  );
+}
+
+export function CitedTraces({ refs, inspect }: { refs: Source[]; inspect: Inspect }) {
+  if (!refs.length) return <p className="trace-caption">Trace ID unavailable in these records.</p>;
+  if (refs.length === 1) return (
+    <p className="trace-caption">Trace ID <TraceId event={refs[0]} inspect={inspect} /></p>
+  );
+  return (
+    <details className="cited-traces">
+      <summary>Trace IDs in the cited logs ({refs.length})</summary>
+      <ul>{refs.map((e) => <li key={e.id}><TraceId event={e} inspect={inspect} /> · {e.service} · {e.id}</li>)}</ul>
+    </details>
+  );
+}
+
+export function Trigger({
   chain,
   inspect,
 }: {
@@ -246,30 +270,34 @@ function Trigger({
   inspect: Inspect;
 }) {
   const { change, failure, timeout, gateway } = chain;
+  const elapsed = Math.round((Date.parse(failure.timestamp) - Date.parse(change.timestamp)) / 1000);
+  const minutes = Math.floor(elapsed / 60);
+  const interval = minutes ? `${minutes} min ${elapsed % 60} s` : `${elapsed} s`;
+  const steps = [
+    { event: failure, label: "First observed failure", detail: `The fraud connection pool was exhausted at its limit of ${failure.fields.pool_max}.` },
+    { event: timeout, label: "Payment processing", detail: "The payment service timed out waiting for the fraud score." },
+    { event: gateway, label: "Checkout response", detail: `The gateway returned HTTP ${gateway.fields.status} to the caller.` },
+  ];
   return (
-    <section className="finding-card">
-      <div className="finding-label">
-        <span aria-hidden="true" />
-        Likely trigger
-      </div>
-      <h3>
-        The fraud database pool shrank from {String(change.fields.previous)} to{" "}
-        {String(change.fields.current)} connections.
-      </h3>
-      <p>
-        <b>{change.service}</b> recorded the change at {clock(change.timestamp)}{" "}
-        IST <Cite event={change} inspect={inspect} />. The pool then filled up
-        on <b>{failure.service}</b> <Cite event={failure} inspect={inspect} />.
-        On the same payment, <b>{timeout.service}</b> timed out waiting for a
-        fraud score <Cite event={timeout} inspect={inspect} /> and
-        <b> {gateway.service}</b> returned HTTP {String(gateway.fields.status)}{" "}
-        <Cite event={gateway} inspect={inspect} />.
-      </p>
-      <div className="correlated">
-        <span aria-hidden="true" className="dashed-link" />
-        {change.trace_id && change.trace_id !== failure.trace_id
-          ? "The earlier change is on a separate trace. Its target and pool size match the failure."
-          : "The earlier change and the failure share the service and pool size."}
+    <section className="finding-card" aria-label="Payment failure summary">
+      <div className="finding-label">Payment trace ID <TraceId event={failure} inspect={inspect} /></div>
+      <h3>Checkout returned HTTP {String(gateway.fields.status)} after fraud scoring timed out.</h3>
+      <ol className="failure-steps">
+        {steps.map(({event, label, detail}) => (
+          <li key={event.id}>
+            <time dateTime={event.timestamp}>{clock(event.timestamp)} IST</time>
+            <div><strong>{label}</strong><span>{event.service}</span><p>{detail} <Cite event={event} inspect={inspect} /></p></div>
+          </li>
+        ))}
+      </ol>
+      <div className="change-context">
+        <h4>Why the pool change is a likely trigger</h4>
+        <p>At {clock(change.timestamp)} IST, {change.service} lowered the {String(change.fields.target)} pool limit
+          from {String(change.fields.previous)} to {String(change.fields.current)} <Cite event={change} inspect={inspect} />.
+          {" "}{interval} later, that service reported exhaustion at the new limit <Cite event={failure} inspect={inspect} />.</p>
+        {change.trace_id && change.trace_id !== failure.trace_id && (
+          <p className="trace-caption">Separate configuration trace ID <TraceId event={change} inspect={inspect} /></p>
+        )}
       </div>
     </section>
   );
@@ -294,6 +322,12 @@ function Timeline({ rows, inspect }: { rows: Source[]; inspect: Inspect }) {
   );
 }
 
+export function isCauseQuestion(turn: Turn) {
+  return turn.status === "completed" && turn.timeline.length > 0 &&
+    /\b(why|cause|caused|failure|failures|what happened|investigate)\b/i.test(turn.question) &&
+    !/insufficient evidence|does not establish an answer/i.test(turn.answer);
+}
+
 export function InvestigationTurn({
   turn,
   inspect,
@@ -315,14 +349,7 @@ export function InvestigationTurn({
       Number.isFinite(e.fields.baseline_pct) &&
       Number.isFinite(e.fields.observed_pct),
   );
-  const showTrigger =
-    completed &&
-    local &&
-    incident.trigger &&
-    /\b(why|cause|caused|failure|failures|what happened|investigate)\b/i.test(
-      turn.question,
-    ) &&
-    !/insufficient evidence|does not establish an answer/i.test(turn.answer);
+  const showTrigger = local && isCauseQuestion(turn) && incident.trigger;
   return (
     <article className="turn" data-turn-id={turn.id}>
       <div className="user">{turn.question}</div>
@@ -334,6 +361,15 @@ export function InvestigationTurn({
       )}
       {completed && (
         <>
+          <div className="run-metrics">
+            {turn.model_label && <b>{turn.model_label}</b>}
+            {turn.model_ms != null && (
+              <span>{!local && turn.model_label?.includes("Gemini") ? "Assessment" : "Model call"} {seconds(turn.model_ms)}</span>
+            )}
+            {turn.elapsed_ms != null && (
+              <span>Total {seconds(turn.elapsed_ms)}</span>
+            )}
+          </div>
           {showTrigger && incident.trigger ? (
             <Trigger chain={incident.trigger} inspect={inspect} />
           ) : (
@@ -346,6 +382,7 @@ export function InvestigationTurn({
                   : "Evidence gap or scope check"}
               </h3>
               <Answer turn={turn} inspect={inspect} />
+              {turn.timeline.length > 0 && <CitedTraces refs={incident.traceRefs} inspect={inspect} />}
             </section>
           )}
           <Trace incident={incident} inspect={inspect} />
@@ -386,15 +423,6 @@ export function InvestigationTurn({
               <Answer turn={turn} inspect={inspect} />
             </details>
           )}
-          <div className="run-metrics">
-            {turn.model_label && <b>{turn.model_label}</b>}
-            {turn.model_ms != null && (
-              <span>Model {seconds(turn.model_ms)}</span>
-            )}
-            {turn.elapsed_ms != null && (
-              <span>Total {seconds(turn.elapsed_ms)}</span>
-            )}
-          </div>
         </>
       )}
       {turn.status === "failed" && turn.timeline.length > 0 && (

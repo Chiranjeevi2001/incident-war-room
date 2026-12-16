@@ -1,0 +1,21 @@
+.workspace-notice {
+  padding: 16px 4vw;
+  color: #496055;
+}
+.composer .focus-note {
+  justify-content: flex-start;
+  gap: 8px;
+  margin: 0 0 7px;
+  font-size: 12px;
+  color: #435d50;
+}
+.focus-note code {
+  overflow-wrap: anywhere;
+}
+.composer .focus-note button {
+  font-size: 12px;
+  background: transparent;
+  color: #27573c;
+  border: 0;
+  text-decoration: underline;
+}

@@ -47,7 +47,7 @@ The INC-001 importer reads six service partitions, filters the 01:45–02:15 IST
 | [UI](UI/README.md) | On-call conversation and citation display |
 | [Telemetry](Telemetry/README.md) | Retrieval, generation and end-to-end timing definitions |
 
-The generator, Oracle ingestion pilot, investigation graph and backend API are executable. The UI remains a design placeholder for the frontend team.
+The generator, Oracle ingestion pilot, investigation graph and backend API are executable. The [INC-001 chat UI](UI/README.md) runs against the session API in `API.local_chat`. The [investigation API](API/README.md) runs the LangGraph workflow.
 
 ## Run the generator tests
 

@@ -1,0 +1,41 @@
+.agent-guide {
+  margin-block: clamp(24px, 5vh, 55px);
+  max-width: 1040px;
+  padding-bottom: 36px;
+}
+.agent-guide .intro { max-width: 64ch; margin-bottom: 22px; }
+.guide-topics { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 16px; }
+.guide-topics button {
+  border: 1px solid #c3cec2;
+  border-radius: 7px;
+  padding: 8px 13px;
+  font-size: 14px;
+  color: #274738;
+  background: #fff;
+}
+.guide-topics button[aria-pressed="true"] { background: #24583e; border-color: #24583e; color: #fff; }
+.guide-panel {
+  background: white;
+  border: 1px solid #d6ddd3;
+  border-radius: 14px;
+  padding: clamp(17px, 3vw, 32px);
+  overflow-wrap: anywhere;
+}
+.guide-panel h2 { font-size: clamp(23px, 3vw, 32px); letter-spacing: -.04em; margin: 0 0 10px; line-height: 1.18; }
+.guide-panel h3, .guide-memory dt { font-size: 17px; font-weight: 650; margin: 22px 0 4px; }
+.guide-panel p, .guide-panel li, .guide-memory dd { color: #43594b; max-width: 76ch; margin: 4px 0 10px; }
+.guide-panel ol { padding-left: 22px; }
+.guide-panel li { padding-left: 3px; }
+.guide-context { background: #eff4ee; border-radius: 5px; padding: 8px 12px; }
+.guide-context strong { margin-right: 8px; }
+.guide-roles { margin: 15px 0 8px; }
+.guide-roles details { border-bottom: 1px solid #dce4da; }
+.guide-roles summary { display: list-item; cursor: pointer; font-weight: 400; color: #285b40; padding: 12px 0; }
+.guide-roles summary > span { display: inline; }
+.guide-roles summary strong { font-size: 15px; margin-right: 9px; }
+.guide-roles summary span span { font-size: 14px; color: #43594b; }
+.guide-roles p { margin: 0 0 12px 18px; }
+.guide-roles summary:focus-visible, .guide-link:focus-visible { outline: 3px solid #55987c; outline-offset: 2px; }
+.guide-example { border-left: 3px solid #7a9e72; padding: 2px 14px; margin-top: 17px; background: #f3f6f0; }
+.guide-example h3 { margin-top: 8px; }
+.guide-link { display: inline-block; margin-top: 12px; color: #24583e; text-underline-offset: 3px; }
