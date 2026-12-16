@@ -201,6 +201,19 @@ test("returns a plain evidence view for an empty result or single observation", 
     trigger: null,
     impact: [],
     standalone: [],
+    traceRefs: [],
   });
   assert.deepEqual(deriveIncident([failure]).standalone, [failure]);
+});
+
+test("shows IDs from single records, scopes repeated IDs to each dataset and retains the separate change trace", async () => {
+  const { deriveIncident } = await projection;
+  const other = { ...failure, dataset_id: "another", id: "other" };
+  const noTrace = { ...gateway, trace_id: null };
+  const result = deriveIncident([gateway, change, failure, other, noTrace]);
+  assert.equal(result.traceRefs.length, 3);
+  assert.ok(result.traceRefs.includes(change));
+  assert.ok(result.traceRefs.includes(failure));
+  assert.ok(result.traceRefs.includes(other));
+  assert.deepEqual(deriveIncident([noTrace]).traceRefs, []);
 });

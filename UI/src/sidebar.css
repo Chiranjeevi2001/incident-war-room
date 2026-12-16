@@ -1,0 +1,137 @@
+/* The room tree scrolls independently of its header and the investigation. */
+.incident-sidebar header {
+  margin-bottom: 20px;
+  flex: none;
+}
+.incident-navigation {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 3px;
+  scrollbar-width: thin;
+}
+.incident-navigation button {
+  width: 100%;
+  text-align: left;
+  border-radius: 6px;
+}
+.incident-navigation button:hover {
+  background: #29443a;
+}
+.incident-navigation button:focus-visible {
+  outline: 2px solid #c5e5a4;
+  outline-offset: -2px;
+}
+.incident-navigation button[aria-current="page"] {
+  background: #354f43;
+  color: #e5f7c7;
+}
+.side-primary,
+.side-room-toggle,
+.side-link,
+.side-create {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.side-primary {
+  padding: 8px;
+  margin: 1px 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+.side-glyph {
+  width: 21px;
+  text-align: center;
+  font-size: 18px;
+}
+.side-caret {
+  margin-left: auto;
+  color: #bdcfc2;
+  font-size: 11px;
+}
+.side-branch {
+  border-left: 1px solid #476050;
+  margin: 2px 0 12px 12px;
+  padding-left: 7px;
+}
+.side-room {
+  padding-left: 6px;
+}
+.side-link,
+.side-room-toggle {
+  padding: 6px;
+  font-size: 13px;
+}
+.side-room-toggle {
+  font-weight: 650;
+}
+.side-sessions {
+  padding-left: 4px;
+}
+.side-sessions ul {
+  list-style: none;
+  padding: 0;
+  margin: 3px 0;
+}
+.side-create {
+  color: #d3ebaf;
+  padding: 6px;
+  font-size: 13px;
+}
+.side-session {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 5px;
+  padding: 7px 6px;
+}
+.side-session-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.side-session.selected .side-session-name {
+  font-weight: 650;
+  color: #eff7de;
+}
+.side-session-meta {
+  grid-column: 1/-1;
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  color: #bacbbc;
+  font-size: 10px;
+}
+.side-tabs {
+  margin: 0 0 5px 9px;
+  border-left: 1px solid #476050;
+  padding-left: 5px;
+}
+.side-tabs small {
+  color: #c4d2c1;
+  margin-left: auto;
+  font-size: 10px;
+}
+.side-more {
+  padding: 8px 6px;
+  font-size: 12px;
+  color: #d3ebaf;
+}
+.shell.collapsed .incident-navigation {
+  padding: 0;
+}
+.shell.collapsed .side-primary {
+  justify-content: center;
+  padding: 8px 0;
+}
+@media (min-width: 721px) {
+  .shell:has(> .incident-sidebar):not(.collapsed) {
+    grid-template-columns: clamp(246px, 21vw, 304px) minmax(0, 1fr);
+  }
+}
+@media (max-width: 720px) {
+  .shell:not(.collapsed) aside.incident-sidebar {
+    width: min(298px, calc(100vw - 46px));
+  }
+}

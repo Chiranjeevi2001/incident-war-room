@@ -40,20 +40,22 @@ function isChange(event: Source) {
   );
 }
 
+function hasTrace(event: Source) {
+  return Boolean(event.dataset_id?.trim() && event.trace_id && /^[A-Za-z0-9_]{1,128}$/.test(event.trace_id));
+}
+
 function sameRequestGroups(events: Source[]): TraceGroup[] {
   const groups = new Map<string, TraceGroup>();
   for (const event of events) {
     if (
-      !event.dataset_id?.trim() ||
-      !event.trace_id ||
-      !/^[A-Za-z0-9_]{1,128}$/.test(event.trace_id) ||
+      !hasTrace(event) ||
       !Number.isFinite(time(event)) ||
       isChange(event) ||
       isMetric(event)
     )
       continue;
     const key = JSON.stringify([event.dataset_id, event.trace_id]);
-    const group = groups.get(key) ?? { traceId: event.trace_id, events: [] };
+    const group = groups.get(key) ?? { traceId: event.trace_id!, events: [] };
     group.events.push(event);
     groups.set(key, group);
   }
@@ -173,6 +175,13 @@ export function deriveIncident(evidence: readonly Source[]) {
       return aTime - bTime || a.event_id.localeCompare(b.event_id);
     });
 
+  // A single cited event can have a trace ID even when there is no cross-service path.
+  const traceRefs = new Map<string, Source>();
+  for (const event of records) {
+    if (!hasTrace(event)) continue;
+    const key = JSON.stringify([event.dataset_id, event.trace_id]);
+    if (!traceRefs.has(key)) traceRefs.set(key, event);
+  }
   const groups = sameRequestGroups(records);
   const trigger = likelyTrigger(groups, records);
   const impact = records.filter(isMetric);
@@ -182,5 +191,5 @@ export function deriveIncident(evidence: readonly Source[]) {
   ]);
   if (trigger) displayed.add(trigger.change);
   const standalone = records.filter((e) => !displayed.has(e));
-  return { groups, trigger, impact, standalone };
+  return { groups, trigger, impact, standalone, traceRefs: [...traceRefs.values()] };
 }
