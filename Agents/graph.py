@@ -2,12 +2,14 @@
 import json
 import inspect
 import logging
+import os
+import asyncio
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
+from uuid import uuid4, uuid5, NAMESPACE_URL
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
@@ -16,8 +18,9 @@ from .models import (AnalystResult, CommanderResult, Event, EvidenceBatch, Incid
                      Report, RunbookResult, SkepticResult, TimelineBatch, Window)
 from .policy import expand_followup_window, validate_citations, validate_plan, validate_request
 from .guardrails import evidence_batches
+from .runbook_catalog import publish_runbook
 
-CATALOG = Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/runbooks.json"
+CATALOG = Path(os.getenv("PAYLOOM_RUNBOOK_CATALOG", Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/runbooks.json"))
 SERVICE_MAP = Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/service_map.json"
 logger = logging.getLogger(__name__)
 
@@ -71,13 +74,21 @@ def model_evidence(events, required_ids=(), budget=14000):
     return [item for _, item in selected], len(events) - len(selected)
 
 
-def instrument_node(name, fn):
+def instrument_node(name, fn, on_progress=None):
     """Log lifecycle and duration without logging prompts or evidence."""
+    def progress(status, state):
+        if on_progress:
+            try:
+                on_progress(name, status, state)
+            except Exception:
+                logger.exception("progress callback failed")
+
     if inspect.iscoroutinefunction(fn):
         @wraps(fn)
         async def async_node(state):
             started = monotonic()
             logger.info("investigation node=%s status=started", name)
+            progress("started", state)
             try:
                 result = await fn(state)
             except Exception as exc:
@@ -85,10 +96,13 @@ def instrument_node(name, fn):
                 from langgraph.errors import GraphInterrupt
                 if isinstance(exc, GraphInterrupt):
                     logger.info("investigation node=%s status=paused", name)
+                    progress("paused", state)
                 else:
                     logger.error("investigation node=%s status=failed error_type=%s", name, type(exc).__name__)
+                    progress("failed", state)
                 raise
             logger.info("investigation node=%s status=completed elapsed_ms=%d", name, (monotonic() - started) * 1000)
+            progress("completed", state)
             return result
         return async_node
 
@@ -96,21 +110,25 @@ def instrument_node(name, fn):
     def sync_node(state):
         started = monotonic()
         logger.info("investigation node=%s status=started", name)
+        progress("started", state)
         try:
             result = fn(state)
         except Exception as exc:
             from langgraph.errors import GraphInterrupt
             if isinstance(exc, GraphInterrupt):
                 logger.info("investigation node=%s status=paused", name)
+                progress("paused", state)
             else:
                 logger.error("investigation node=%s status=failed error_type=%s", name, type(exc).__name__)
+                progress("failed", state)
             raise
         logger.info("investigation node=%s status=completed elapsed_ms=%d", name, (monotonic() - started) * 1000)
+        progress("completed", state)
         return result
     return sync_node
 
 
-def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer):
+def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer, on_progress=None):
     """Compile a graph bound to one trusted principal and authorized scope."""
     catalog = json.loads(CATALOG.read_text())
     service_map = json.loads(SERVICE_MAP.read_text())
@@ -279,9 +297,10 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
             if (event.service == "deploy-svc" and event.fields.get("event") in CHANGE_EVENTS
                     and isinstance(target, str) and target in known_services and target in policy.services):
                 services.add(target)
+        current_catalog = json.loads(CATALOG.read_text())
         result = await agent.invoke("runbook", {"hypotheses": [hypothesis.model_dump(mode="json")],
-                                    "supporting_services": sorted(services), "catalog": catalog, "review": state.review}, RunbookResult)
-        chosen = next((item for item in catalog if item["id"] == result.runbook_id), None)
+                                    "supporting_services": sorted(services), "catalog": current_catalog, "review": state.review}, RunbookResult)
+        chosen = next((item for item in current_catalog if item["id"] == result.runbook_id), None)
         if result.runbook_id is not None and chosen is None:
             raise ValueError("Runbook recommendation references an unknown catalog entry")
         if chosen and "*" not in chosen["applies_to"] and not set(chosen["applies_to"]) & services:
@@ -325,11 +344,21 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
             await guardrails.check(solution)
         return {"human_solution": solution or None}
 
-    def draft(state):
-        answer = interrupt({"type": "create_runbook_draft", "solution": state.human_solution})
-        if not isinstance(answer, bool):
-            raise ValueError("Draft confirmation must be true or false")
-        return {"runbook_draft": {"id": str(uuid4()), "incident_id": state.incident_id, "author_id": policy.principal_id, "status": "pending_owner_review", "solution": state.human_solution} if answer else None}
+    async def draft(state):
+        runbook_id = "RB-" + uuid5(NAMESPACE_URL, "payloom:" + state.incident_id).hex[:12].upper()
+        answer = interrupt({"type": "runbook_publication", "runbook_id": runbook_id,
+                            "title": state.human_solution.splitlines()[0][:120],
+                            "procedure": state.human_solution,
+                            "services": state.runbook_basis_services,
+                            "message": "Approve adding this proposed procedure to the shared runbook catalog?"})
+        if not isinstance(answer, dict) or answer.get("decision") not in {"approve", "reject"}:
+            raise ValueError("A runbook publication decision is required")
+        if answer["decision"] == "reject":
+            return {"runbook_draft": {"id": runbook_id, "status": "rejected", "solution": state.human_solution}}
+        item = await asyncio.to_thread(publish_runbook, CATALOG, runbook_id=runbook_id,
+            title=state.human_solution.splitlines()[0][:120], procedure=state.human_solution,
+            services=state.runbook_basis_services, principal_id=policy.principal_id)
+        return {"runbook_draft": {**item, "incident_id": state.incident_id}}
 
     async def scribe(state):
         required = {eid for hypothesis in state.hypotheses for eid in hypothesis.supporting_event_ids}
@@ -384,7 +413,7 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
 
     g = StateGraph(IncidentState)
     for name, fn in [("guard", guard), ("commander", commander), ("clarify", clarify), ("retrieve", retrieve), ("rank", rank), ("timeline", timeline), ("analyst", analyst), ("skeptic", skeptic), ("retry", retry), ("runbook", runbook), ("review", review), ("gap", gap), ("draft", draft), ("scribe", scribe), ("report_review", report_review)]:
-        g.add_node(name, instrument_node(name, fn))
+        g.add_node(name, instrument_node(name, fn, on_progress))
     g.add_edge(START, "guard")
     g.add_edge("guard", "commander")
     g.add_conditional_edges("commander", lambda s: "clarify" if s.status == "clarification_needed" else "retrieve")

@@ -28,6 +28,8 @@ def required(name):
 def sdk_config():
     path = str(Path(os.environ.get("OCI_CLI_CONFIG_FILE", "~/.oci/config")).expanduser())
     config = oci.config.from_file(path, os.environ.get("OCI_PROFILE", "DEFAULT"))
+    if os.environ.get("PAYLOOM_OCI_KEY_FILE"):
+        config["key_file"] = str(Path(os.environ["PAYLOOM_OCI_KEY_FILE"]).expanduser())
     if config.get("security_token_file"):
         token = Path(config["security_token_file"]).expanduser().read_text().strip()
         key = oci.signer.load_private_key_from_file(config["key_file"], config.get("pass_phrase"))
@@ -62,7 +64,7 @@ def pool_options(prefix):
 
 
 @asynccontextmanager
-async def configured_investigator(*, policy, processing=None):
+async def configured_investigator(*, policy, processing=None, on_progress=None):
     """Build an investigator for a trusted principal; caller keeps context open."""
     config, signer = sdk_config()
     signer_options = {"signer": signer} if signer else {}
@@ -97,7 +99,8 @@ async def configured_investigator(*, policy, processing=None):
         evidence = OracleEvidence(pool, embed_client, required("PAYLOOM_EMBEDDING_COMPARTMENT_OCID"),
                                   region=embed_region, schema=os.environ.get("PAYLOOM_DB_SCHEMA") or None)
         yield Investigator(agent=agent, guardrails=guardrails, evidence=evidence,
-                           processing=processing or SharedProcessing(evidence), policy=policy, checkpointer=saver)
+                           processing=processing or SharedProcessing(evidence), policy=policy, checkpointer=saver,
+                           on_progress=on_progress)
     finally:
         try:
             if checkpoint_pool is not None:

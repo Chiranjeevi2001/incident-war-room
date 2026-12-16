@@ -1,6 +1,10 @@
 """Offline integration tests across the graph and shared retrieval components."""
 from datetime import timedelta
 import unittest
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -133,20 +137,29 @@ class IntegratedGraphTests(unittest.IsolatedAsyncioTestCase):
         from Agents import models
         names = [name for name, cls in vars(models).items() if isinstance(cls, type) and getattr(cls, "__module__", None) == models.__name__]
         saver = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=[("Agents.models", name) for name in names]))
-        app = Investigator(agent=IncidentAgent(), guardrails=Guard(), evidence=self.evidence,
-                           processing=self.processing, policy=self.policy, checkpointer=saver)
-        midpoint = WINDOW.start + (WINDOW.end - WINDOW.start) / 2
-        thread, _ = await app.start(IncidentState(incident_id="INC-001", owner_id="engineer", dataset_id="D", question="Why did payments fail?", environment="demo", incident_time=midpoint))
-        config = {"configurable": {"thread_id": thread}}
-        snapshot = await app.graph.aget_state(config)
-        self.assertEqual(snapshot.interrupts[0].value["type"], "runbook_gap")
-        self.assertTrue(any(e.fields.get("current") == 5 for e in snapshot.values["timeline"]))
-        await app.resume(thread, {"action": "provide", "text": "Restore the pool configuration after checking capacity."})
-        snapshot = await app.graph.aget_state(config)
-        self.assertEqual(snapshot.interrupts[0].value["type"], "create_runbook_draft")
-        await app.resume(thread, True)
-        snapshot = await app.graph.aget_state(config)
-        self.assertEqual(snapshot.values["runbook_draft"]["status"], "pending_owner_review")
-        self.assertEqual(snapshot.interrupts[0].value["type"], "report_review")
-        result = await app.resume(thread, {"report_id": snapshot.values["report_id"], "decision": "approve"})
-        self.assertEqual(result["status"], "completed")
+        from Agents import graph
+        with TemporaryDirectory() as directory:
+            catalog_path = Path(directory) / "runbooks.json"
+            catalog_path.write_text(json.dumps([]), encoding="utf-8")
+            with patch.object(graph, "CATALOG", catalog_path):
+                app = Investigator(agent=IncidentAgent(), guardrails=Guard(), evidence=self.evidence,
+                                   processing=self.processing, policy=self.policy, checkpointer=saver)
+                midpoint = WINDOW.start + (WINDOW.end - WINDOW.start) / 2
+                thread, _ = await app.start(IncidentState(incident_id="INC-001", owner_id="engineer", dataset_id="D", question="Why did payments fail?", environment="demo", incident_time=midpoint))
+                config = {"configurable": {"thread_id": thread}}
+                snapshot = await app.graph.aget_state(config)
+                self.assertEqual(snapshot.interrupts[0].value["type"], "runbook_gap")
+                self.assertTrue(any(e.fields.get("current") == 5 for e in snapshot.values["timeline"]))
+                await app.resume(thread, {"action": "provide", "text": "Restore the pool configuration after checking capacity."})
+                snapshot = await app.graph.aget_state(config)
+                publication = snapshot.interrupts[0].value
+                self.assertEqual(publication["type"], "runbook_publication")
+                self.assertEqual(publication["procedure"], "Restore the pool configuration after checking capacity.")
+                await app.resume(thread, {"decision": "approve"})
+                snapshot = await app.graph.aget_state(config)
+                self.assertEqual(snapshot.values["runbook_draft"]["status"], "approved")
+                self.assertEqual(snapshot.values["runbook_draft"]["approved_by"], "engineer")
+                self.assertEqual(len(json.loads(catalog_path.read_text(encoding="utf-8"))), 1)
+                self.assertEqual(snapshot.interrupts[0].value["type"], "report_review")
+                result = await app.resume(thread, {"report_id": snapshot.values["report_id"], "decision": "approve"})
+                self.assertEqual(result["status"], "completed")

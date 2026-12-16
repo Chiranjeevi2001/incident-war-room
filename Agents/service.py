@@ -25,13 +25,14 @@ async def oracle_checkpointer(connection_string):
 
 
 class Investigator:
-    def __init__(self, *, agent, guardrails, evidence, processing, policy, checkpointer):
+    def __init__(self, *, agent, guardrails, evidence, processing, policy, checkpointer, on_progress=None):
         self.policy = policy
         self.guardrails = guardrails
         self.graph = build_graph(agent=agent, guardrails=guardrails, evidence=evidence,
-                                 processing=processing, policy=policy, checkpointer=checkpointer)
+                                 processing=processing, policy=policy, checkpointer=checkpointer,
+                                 on_progress=on_progress)
 
-    async def start(self, request: IncidentState):
+    async def start(self, request: IncidentState, thread_id=None):
         validate_request(request, self.policy)
         # LangGraph checkpoints input before its first node. Check text before
         # invoking the graph so rejected content is never checkpointed there.
@@ -43,7 +44,7 @@ class Investigator:
             incident_time=request.incident_time, timezone=request.timezone,
             service_hint=request.service_hint, environment=request.environment,
         )
-        thread_id = str(uuid4())
+        thread_id = thread_id or str(uuid4())
         config = {"configurable": {"thread_id": thread_id}}
         result = await self.graph.ainvoke(request, config)
         return thread_id, result
@@ -68,9 +69,9 @@ class Investigator:
         if kind == "clarification":
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError("Clarification must be nonempty text")
-        elif kind == "create_runbook_draft":
-            if type(answer) is not bool:
-                raise ValueError("Draft confirmation must be true or false")
+        elif kind == "runbook_publication":
+            if not isinstance(answer, dict) or set(answer) != {"decision"} or answer.get("decision") not in {"approve", "reject"}:
+                raise ValueError("Runbook publication decision must be approve or reject")
         elif kind in allowed_keys:
             if not self.policy.can_review:
                 raise PermissionError("Reviewer is not authorized")
@@ -120,3 +121,7 @@ class Investigator:
                 if isinstance(value, str) and value:
                     await self.guardrails.check(value)
         return await self.graph.ainvoke(Command(resume=answer), config)
+
+    async def continue_checkpoint(self, thread_id: str):
+        """Continue graph work from its last durable checkpoint after restart."""
+        return await self.graph.ainvoke(None, {"configurable": {"thread_id": thread_id}})

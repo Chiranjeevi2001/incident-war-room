@@ -43,7 +43,7 @@ The INC-001 importer reads six service partitions, filters the 01:45–02:15 IST
 | [UI](UI/README.md) | On-call conversation and citation display |
 | [Telemetry](Telemetry/README.md) | Retrieval, generation and end-to-end timing definitions |
 
-The generator and Oracle ingestion pilot are executable. The other module guides describe the investigation workflow.
+The generator, Oracle ingestion pilot, investigation graph and backend API are executable. The UI remains a design placeholder for the frontend team.
 
 ## Run the generator tests
 
