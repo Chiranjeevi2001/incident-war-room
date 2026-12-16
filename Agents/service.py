@@ -56,6 +56,8 @@ class Investigator:
             prior_human_decisions=request.prior_human_decisions,
             incident_memory=request.incident_memory,
             followup_explicit_time=request.followup_explicit_time,
+            followup_explicit_service=request.followup_explicit_service,
+            search_retries=request.search_retries,
             incident_time=request.incident_time, timezone=request.timezone,
             service_hint=request.service_hint, environment=request.environment,
         )

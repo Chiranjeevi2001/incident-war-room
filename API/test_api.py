@@ -125,6 +125,13 @@ class QueueWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await recovery_decision(investigator, "t", pending))[0], "advanced")
         self.assertEqual((await recovery_decision(investigator, "t", {}))[0], "ambiguous")
 
+    async def test_stale_worker_scan_cannot_restart_completed_turn(self):
+        store = SimpleNamespace(get=lambda _: {'status':'completed'}, set_status=AsyncMock())
+        app = SimpleNamespace(state=SimpleNamespace(store=store, tasks={'i':object()}))
+        await run_record(app, 'i', recovering=True)
+        store.set_status.assert_not_called()
+        self.assertEqual(app.state.tasks, {})
+
     async def test_wakeup_during_drain_is_not_lost(self):
         wake = asyncio.Event()
         called = asyncio.Event()
@@ -302,7 +309,7 @@ class ApiRouteTests(unittest.TestCase):
         self.assertEqual(response.json()['item']['message'], 'source')
         self.assertEqual(self.client.get('/api/v1/investigations/inv-1/evidence/other').status_code, 404)
         old_state = json.loads(api_app.state.store.row['state'])
-        api_app.state.store.turns = lambda _: [{'turn_id':'old', 'state':old_state}]
+        api_app.state.store.turns = lambda _, turn_id: [{'turn_id':'old', 'state':old_state}] if turn_id=='old' else []
         api_app.state.store.row['state'] = '{}'
         self.assertEqual(self.client.get('/api/v1/investigations/inv-1/evidence/E1?turn_id=old').status_code, 200)
         self.assertEqual(self.client.get('/api/v1/investigations/inv-1/evidence/E1?turn_id=other').status_code, 404)

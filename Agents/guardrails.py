@@ -37,6 +37,17 @@ def evidence_batches(events, max_chars=8000):
         yield "[" + ",".join(parts) + "]"
 
 
+async def check_evidence(guardrails, events):
+    """Check each batch with at most three OCI requests in flight."""
+    batches = list(evidence_batches(events))
+    for start in range(0, len(batches), 3):
+        results = await asyncio.gather(*(guardrails.check(batch) for batch in batches[start:start+3]),
+                                       return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+
 class GuardrailRejected(ValueError):
     pass
 

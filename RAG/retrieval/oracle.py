@@ -198,6 +198,27 @@ class OracleEvidenceStore:
             memberships.setdefault(cid, []).append(event.event_id)
         return list(events.values()), memberships
 
+    def event_samples(self, dataset_id, services, window, event_types, per_type=24):
+        """Select bounded samples across the full time window by event type."""
+        if not 1 <= per_type <= 32 or not 1 <= len(event_types) <= 8:
+            raise ValueError("Invalid event sample limits")
+        event_type = "json_value(e.record_json, '$.fields.event' returning varchar2(128))"
+        sql = f"""
+            SELECT event_id FROM (
+                SELECT e.event_id,
+                    row_number() over (partition by {event_type} order by e.event_utc, e.event_id) AS ordinal,
+                    count(*) over (partition by {event_type}) AS total
+                FROM {self.table('PLP1_R_EVENTS')} e
+                WHERE e.dataset_id=:d AND e.service_name IN ({self.service_sql()})
+                  AND e.event_utc>=:start_utc AND e.event_utc<:end_utc
+                  AND {event_type} IN ({self.ids_sql('types')})
+            )
+            WHERE mod(ordinal - 1, greatest(1, ceil(total / :per_type))) = 0
+        """
+        bounds = dict(self.scope(dataset_id, services, window), types=json.dumps(event_types), per_type=per_type)
+        ids = [row[0] for row in self.read(sql, bounds)]
+        return self.events(dataset_id, ids, services, window)
+
     def events(self, dataset_id, event_ids, services, window):
         if not event_ids:
             return []

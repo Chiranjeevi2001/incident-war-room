@@ -85,9 +85,10 @@ class IntegratedGraphTests(unittest.IsolatedAsyncioTestCase):
             async def invoke(self, role, payload, model):
                 calls.append((role, payload))
                 if role == 'followup_route':
-                    return model.model_validate({'needs_investigation':self.needs_investigation, 'new_scope':self.needs_investigation, 'reason':'A later incident needs evidence.'})
-                if role == 'followup_answer':
-                    return model.model_validate({'text':'Prior findings.', 'cited_event_ids':[payload['timeline'][0]['event_id']]})
+                    return model.model_validate({'needs_investigation':self.needs_investigation,
+                        'new_scope':self.needs_investigation, 'reason':'Use the existing findings or investigate the later time.',
+                        'context_answer':None if self.needs_investigation else {
+                            'text':'Prior findings.', 'cited_event_ids':[payload['timeline'][0]['event_id']]}})
                 if role == 'commander':
                     return model.model_validate({'clarification_question':'When did it start?'})
                 raise AssertionError(role)
@@ -112,7 +113,7 @@ class IntegratedGraphTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(calls[-1][1]['incident_time'])
             else:
                 self.assertEqual(snapshot.values['status'], 'completed')
-                self.assertEqual([role for role, _ in calls], ['followup_route', 'followup_answer'])
+                self.assertEqual([role for role, _ in calls], ['followup_route'])
 
     async def test_declining_new_scope_carries_forward_prior_report_with_limit(self):
         found = await self.evidence.search('D', self.plan, self.policy)

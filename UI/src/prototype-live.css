@@ -37,3 +37,5 @@
 .print-sources { display:none; }
 @media print { .print-sources { display:block; margin:20px 0 0; padding-left:25px; font-size:10px; overflow-wrap:anywhere; } }
 #layout .answer-lead { display:block; font-size:clamp(21px,1.75vw,26px); line-height:1.28; letter-spacing:-.027em; margin:10px 0 7px; font-weight:550; color:var(--fg); }
+
+.review-card .control[aria-busy="true"] { background: var(--accent); color: var(--accent-ink); opacity: 1; cursor: progress; }

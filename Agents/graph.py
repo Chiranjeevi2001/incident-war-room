@@ -18,8 +18,9 @@ from langgraph.types import Command, interrupt
 from .models import (AnalystResult, CommanderResult, Event, EvidenceBatch, FollowupRoute, IncidentState, Plan, RankingBatch,
                      Report, RunbookResult, SkepticResult, TimelineBatch, Window)
 from .policy import expand_followup_window, validate_citations, validate_plan, validate_request
-from .guardrails import evidence_batches
+from .guardrails import GuardrailRejected, check_evidence, evidence_batches
 from .runbook_catalog import publish_runbook
+from .processing import broad_incident_question
 
 CATALOG = Path(os.getenv("PAYLOOM_RUNBOOK_CATALOG", Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/runbooks.json"))
 SERVICE_MAP = Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/service_map.json"
@@ -293,16 +294,45 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         memory = state.incident_memory
         plan = Plan.model_validate(memory['retrieval_plan'])
         validate_plan(plan, policy)
+        changed_scope = ((state.followup_explicit_time and state.incident_time is not None
+                          and not plan.window.start <= state.incident_time < plan.window.end)
+                         or (state.followup_explicit_service and state.service_hint not in plan.services))
+        clock = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\s*(IST|UTC)\b", state.question, re.IGNORECASE)
+        if clock and re.match(r"\s*(?:investigate|check|search|look into)\b", state.question, re.IGNORECASE):
+            zone = timezone(timedelta(hours=5, minutes=30)) if clock[3].upper() == 'IST' else timezone.utc
+            start = plan.window.start.astimezone(zone)
+            requested = start.replace(hour=int(clock[1]), minute=int(clock[2]), second=0, microsecond=0)
+            if requested < start:
+                requested += timedelta(days=1)
+            changed_scope |= requested >= plan.window.end
+        if changed_scope:
+            return {'followup_route':'consent', 'followup_new_scope':True,
+                    'clarification_question':'The requested scope is outside the saved investigation.'}
         summary = {'report':(memory.get('report') or {}).get('text', '')[:1500],
                    'hypotheses':[{'summary':item.get('summary', '')[:500], 'unknowns':[str(value)[:200] for value in item.get('unknowns', [])[:3]]} for item in (memory.get('hypotheses') or [])[:3]],
                    'report_review':(memory.get('report_review') or {}).get('decision'),
                    'coverage':memory.get('coverage'), 'warnings':[str(item)[:200] for item in (memory.get('retrieval_warnings') or [])[:3]]}
+        candidates = [Event.model_validate(item) for item in memory.get('timeline') or []]
+        if any(event.dataset_id != state.dataset_id or event.service not in policy.services
+               or not plan.window.start <= event.timestamp < plan.window.end for event in candidates):
+            raise PermissionError('Prior incident evidence is outside scope')
+        cited_ids = set((memory.get('report') or {}).get('cited_event_ids') or [])
+        sample, _ = model_evidence([event for event in candidates if event.event_id in cited_ids], budget=3500)
+        summary['runbook'] = {key: (memory.get('runbook') or {}).get(key) for key in ('id', 'title', 'risk')}
+        summary['remediation_decision'] = (memory.get('review') or {}).get('decision')
         await guardrails.check(json.dumps(summary, default=str))
+        for batch in evidence_batches(event for event in candidates if event.event_id in {item['event_id'] for item in sample}):
+            await guardrails.check(batch)
         route = await agent.invoke('followup_route', {'question': state.question, 'prior_questions': state.prior_questions, 'prior_answers':state.prior_answers,
-                                   'scope': plan.model_dump(mode='json'), 'findings': summary}, FollowupRoute)
-        await guardrails.check(route.reason)
-        changed_scope = (state.incident_time is not None and not plan.window.start <= state.incident_time < plan.window.end) or (state.service_hint is not None and state.service_hint not in plan.services)
-        return {'followup_route': 'consent' if route.needs_investigation or changed_scope or route.new_scope else 'answer', 'followup_new_scope':route.new_scope or changed_scope, 'clarification_question': route.reason[:500]}
+                                   'scope': plan.model_dump(mode='json'), 'findings': summary, 'timeline':sample}, FollowupRoute)
+        needs_consent = route.needs_investigation or route.new_scope
+        if needs_consent:
+            await guardrails.check(route.reason)
+        draft = route.context_answer
+        if draft and (not draft.text.strip() or not set(draft.cited_event_ids) <= {item['event_id'] for item in sample}):
+            draft = None
+        return {'followup_route':'consent' if needs_consent else 'answer', 'followup_new_scope':route.new_scope,
+                'clarification_question':route.reason if needs_consent else None, 'followup_draft':None if needs_consent else draft}
 
     async def followup_consent(state):
         answer = interrupt({'type': 'followup_consent', 'question': (state.clarification_question or 'This needs another investigation.') + ' Run another investigation?',
@@ -321,19 +351,27 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         memory = state.incident_memory
         plan = Plan.model_validate(memory['retrieval_plan'])
         validate_plan(plan, policy)
-        ids = list(dict.fromkeys(event['event_id'] for event in memory.get('timeline') or []))
+        if state.followup_draft:
+            draft = safe_sampled_count(state.question, state.followup_draft)
+            if memory.get('coverage') != 'complete' or memory.get('retrieval_warnings'):
+                draft = draft.model_copy(update={'text':draft.text + ' The earlier investigation has coverage or search limitations.'})
+            await guardrails.check(draft.text)
+            cited = set(draft.cited_event_ids)
+            return {'report':draft, 'report_id':str(uuid4()), 'retrieval_plan':plan,
+                    'timeline':[Event.model_validate(event) for event in memory.get('timeline') or [] if event['event_id'] in cited],
+                    'coverage':memory.get('coverage') or 'unknown', 'retrieval_warnings':memory.get('retrieval_warnings') or [],
+                    'answer_kind':'context', 'incident_memory':None, 'followup_draft':None, 'status':'completed'}
+        prior_report = Report.model_validate(memory['report']) if state.followup_declined and state.followup_new_scope else None
+        ids = (list(dict.fromkeys(prior_report.cited_event_ids)) if prior_report else
+               list(dict.fromkeys(event['event_id'] for event in memory.get('timeline') or [])))
         events = await evidence.resolve(state.dataset_id, ids, plan, policy)
         if set(ids) != {event.event_id for event in events} or any(event.dataset_id != state.dataset_id or event.service not in policy.services or not plan.window.start <= event.timestamp < plan.window.end for event in events):
             raise PermissionError('Prior incident evidence is unavailable or outside scope')
-        for batch in evidence_batches(events):
-            await guardrails.check(batch)
-        if state.followup_declined and state.followup_new_scope:
-            previous = Report.model_validate(memory.get('report') or {})
-            if not set(previous.cited_event_ids) <= {event.event_id for event in events}:
-                raise ValueError('Prior report cites unavailable evidence')
+        await check_evidence(guardrails, events)
+        if prior_report:
             report = Report(text='No additional investigation was performed. The earlier investigation found: '
-                            + previous.text + ' The earlier evidence does not establish what happened in the newly requested scope.',
-                            cited_event_ids=previous.cited_event_ids)
+                            + prior_report.text + ' The earlier evidence does not establish what happened in the newly requested scope.',
+                            cited_event_ids=prior_report.cited_event_ids)
             if (memory.get('report_review') or {}).get('support_verification') == 'not_independently_verified':
                 report = report.model_copy(update={'text':report.text + ' The earlier report contains edits that were not independently verified.'})
             await guardrails.check(report.text)
@@ -400,6 +438,8 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
             if not re.search(r'\bfailover\b', query, re.IGNORECASE):
                 query = (query[:7991] + ' failover').strip()
             result.plan = result.plan.model_copy(update={'services': services, 'search_query': query})
+        if broad_incident_question(state.question) and not state.service_hint:
+            result.plan.services = sorted(permitted_map["services"])
         if state.investigation_round == 0:
             result.plan.window = Window(start=resolved_time - timedelta(minutes=15),
                                         end=resolved_time + timedelta(minutes=15))
@@ -489,8 +529,7 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
 
     async def analyst(state):
         validate_request(state, policy)
-        for batch in evidence_batches(state.timeline):
-            await guardrails.check(batch)
+        await check_evidence(guardrails, state.timeline)
         timeline, omitted = model_evidence(state.timeline)
         warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
         result = await agent.invoke("analyst", {"question": state.question, "prior_questions": state.prior_questions, "prior_human_decisions":[d.model_dump() for d in state.prior_human_decisions],
@@ -527,7 +566,7 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
     def after_skeptic(state):
         if state.skeptic_review.verdict == "supported" and state.skeptic_review.actionable_incident:
             return "runbook"
-        if state.skeptic_review.verdict == "investigate_further" and state.investigation_round < 2:
+        if state.skeptic_review.verdict == "investigate_further" and state.investigation_round < state.search_retries:
             return "retry"
         return "scribe"
 
@@ -616,27 +655,40 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
             services=state.runbook_basis_services, principal_id=policy.principal_id)
         return {"runbook_draft": {**item, "incident_id": state.incident_id}}
 
-    async def scribe(state):
-        required = {eid for hypothesis in state.hypotheses for eid in hypothesis.supporting_event_ids}
-        # Keep the final role below OCI agent request limits after JSON schema
-        # and workflow metadata are added. Required hypothesis citations stay in.
-        timeline, omitted = model_evidence(state.timeline, required, budget=2500)
-        warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
+    async def summarize_count(state):
         target = aggregate_target(state.question, state.timeline)
         if target and hasattr(evidence, 'count_distinct'):
-            sample_ids = [item['event_id'] for item in timeline if item['service'] == target['service']
-                          and item['fields'].get('event') == target['event_name']][:3]
+            sample_ids = [event.event_id for event in state.timeline if event.service == target['service']
+                          and event.fields.get('event') == target['event_name']][:3]
             if sample_ids:
                 try:
                     aggregate = await evidence.count_distinct(state.dataset_id, state.retrieval_plan, policy, **target)
                     text = (f"A complete scoped count found {aggregate['value']} distinct {target['field'].replace('_id', '')} IDs "
                             f"across {aggregate['matched_records']} matching {target['service']} records. "
                             "The cited records are examples; the aggregate covers the full authorized window.")
+                    if re.search(r'\bfailover\b', state.question, re.IGNORECASE):
+                        failover = next((event for event in state.timeline if event.fields.get('event') == 'primary_failover'), None)
+                        if failover:
+                            text += ' The timeline records a primary failover in this window. The aggregate counts matching retries across the window and does not establish the cause of each failure.'
+                            sample_ids.append(failover.event_id)
+                    cited = set(sample_ids)
+                    for batch in evidence_batches(event for event in state.timeline if event.event_id in cited):
+                        await guardrails.check(batch)
                     await guardrails.check(text)
                     return {'report':Report(text=text,cited_event_ids=sample_ids), 'report_id':str(uuid4()),
                             'aggregate':aggregate, 'status':'awaiting_report_review'}
+                except GuardrailRejected:
+                    raise
                 except Exception as exc:
                     logger.warning('scoped aggregate unavailable error_type=%s',type(exc).__name__)
+        return {}
+
+    async def scribe(state):
+        required = {eid for hypothesis in state.hypotheses for eid in hypothesis.supporting_event_ids}
+        # Keep the final role below OCI agent request limits after JSON schema
+        # and workflow metadata are added. Required hypothesis citations stay in.
+        timeline, omitted = model_evidence(state.timeline, required, budget=2500)
+        warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
         if not state.hypotheses:
             report = insufficient_evidence_report(state.question, timeline)
         else:
@@ -696,7 +748,7 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
                                   "reviewed_at": datetime.now(timezone.utc).isoformat()}, "status": "completed"}
 
     g = StateGraph(IncidentState)
-    for name, fn in [("guard", guard), ("followup_route", followup_route), ("followup_consent", followup_consent), ("followup_answer", followup_answer), ("commander", commander), ("clarify", clarify), ("retrieve", retrieve), ("rank", rank), ("timeline", timeline), ("analyst", analyst), ("skeptic", skeptic), ("retry", retry), ("runbook", runbook), ("review", review), ("gap", gap), ("draft", draft), ("scribe", scribe), ("report_review", report_review)]:
+    for name, fn in [("guard", guard), ("followup_route", followup_route), ("followup_consent", followup_consent), ("followup_answer", followup_answer), ("commander", commander), ("clarify", clarify), ("retrieve", retrieve), ("rank", rank), ("timeline", timeline), ("summarize_count", summarize_count), ("analyst", analyst), ("skeptic", skeptic), ("retry", retry), ("runbook", runbook), ("review", review), ("gap", gap), ("draft", draft), ("scribe", scribe), ("report_review", report_review)]:
         g.add_node(name, instrument_node(name, fn, on_progress))
     g.add_edge(START, "guard")
     g.add_conditional_edges("guard", lambda s: "followup_route" if s.incident_memory else "commander")
@@ -705,8 +757,10 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
     g.add_edge("followup_answer", END)
     g.add_conditional_edges("commander", lambda s: "clarify" if s.status == "clarification_needed" else "retrieve")
     g.add_edge("clarify", "commander")
-    for first, second in [("retrieve", "rank"), ("rank", "timeline"), ("timeline", "analyst"), ("analyst", "skeptic"), ("retry", "commander")]:
+    for first, second in [("retrieve", "rank"), ("rank", "timeline"), ("analyst", "skeptic"), ("retry", "commander")]:
         g.add_edge(first, second)
+    g.add_conditional_edges("timeline", lambda state: "summarize_count" if is_count_question(state.question) and hasattr(evidence, "count_distinct") else "analyst")
+    g.add_conditional_edges("summarize_count", lambda state: "report_review" if state.aggregate else "analyst")
     g.add_conditional_edges("skeptic", after_skeptic)
     g.add_conditional_edges("runbook", lambda s: "review" if s.runbook else "gap")
     g.add_conditional_edges("review", lambda s: "runbook" if s.review["decision"] == "changes_requested" and s.review_revision_count < 2 else "scribe")

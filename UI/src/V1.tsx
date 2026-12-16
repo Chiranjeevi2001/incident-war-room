@@ -63,6 +63,8 @@ function App(){
   const [response,setResponse]=useState(''),[confirmation,setConfirmation]=useState(''),[source,setSource]=useState<Json>();
   const [dialog,setDialog]=useState(''),[search,setSearch]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false),[folded,setFolded]=useState(false),[drawer,setDrawer]=useState(false);
   const [reportTurnId,setReportTurnId]=useState('');
+  const [pendingDecision,setPendingDecision]=useState(''), [sourcePending,setSourcePending]=useState(false), [sourceError,setSourceError]=useState('');
+  const sourceRequest=useRef<AbortController>(), submitting=useRef(false);
   const [theme,setTheme]=useState(()=>localStorage.getItem('payloom.theme') || (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
   const key=useRef<{signature:string;value:string}>(), selectedId=useRef(id), generation=useRef(0), sheet=useRef<HTMLDialogElement>(null), scroll=useRef<HTMLDivElement>(null);
   const pages=useRef<{id:string;turn:string;items:Json[];next:string|null}>({id:'',turn:'',items:[],next:null}); selectedId.current=id;
@@ -73,18 +75,23 @@ function App(){
   async function refresh(selected=id, includeList=false){
     const seq=++generation.current;
     if(!selected){const list=await api('investigations');if(seq===generation.current)setItems(list.items||[]);return}
-    const [detail,history,sources,list]=await Promise.all([api('investigations/'+selected),api('investigations/'+selected+'/turns'),api('investigations/'+selected+'/evidence?limit=100'),includeList?api('investigations'):Promise.resolve(null)]);
+    const detailRequest=api('investigations/'+selected).then(detail=>{
+      if(selectedId.current===selected&&seq===generation.current)
+        setRecord(current=>(current?.revision??0)>detail.revision?current:detail);
+      return detail;
+    });
+    const [detail,history,sources,list]=await Promise.all([detailRequest,api('investigations/'+selected+'/turns'),api('investigations/'+selected+'/evidence?limit=100'),includeList?api('investigations'):Promise.resolve(null)]);
     if(list && selectedId.current===selected)setItems(list.items||[]);
     if(selectedId.current!==selected || seq!==generation.current)return;
     if(!list)setItems(current=>current.map(item=>item.investigation_id===selected?{...item,...detail}:item));
     const historyItems=history.items||[], turn=historyItems[historyItems.length-1]?.turn_id||'', first=sources.items||[];
     const prior=pages.current, same=prior.id===selected&&prior.turn===turn&&prior.items.length>first.length&&first.every((e:Json,i:number)=>e.event_id===prior.items[i]?.event_id);
     pages.current=same?prior:{id:selected,turn,items:first,next:sources.next_cursor||null};
-    setRecord(detail);setTurns(historyItems);setEvidence(pages.current.items);setEvidenceNext(pages.current.next);
+    setTurns(historyItems);setEvidence(pages.current.items);setEvidenceNext(pages.current.next);
   }
   useEffect(()=>{api('investigation-config').then(setConfig).catch(e=>setError(e.message))},[]);
   useEffect(()=>{
-    let alive=true;setRecord(undefined);setTurns([]);setEvidence([]);setSource(undefined);setReportTurnId('');
+    let alive=true;sourceRequest.current?.abort();setDialog('');setRecord(undefined);setTurns([]);setEvidence([]);setSource(undefined);setReportTurnId('');
     refresh(id,true).catch(e=>{if(alive)setError(e.message)});
     if(!id){localStorage.removeItem('payloom.v1.selected');return()=>{alive=false}};
     localStorage.setItem('payloom.v1.selected',id);
@@ -96,29 +103,30 @@ function App(){
     },300)};
     events.onopen=update;events.addEventListener('status',update);
     events.addEventListener('stage',(event:Event)=>{
-      try{const stage=JSON.parse((event as MessageEvent).data);if(alive&&selectedId.current===id)setRecord(current=>current?{...current,stage:stage.stage,progress_message:stage.message}:current)}catch{update()}
+      try{const stage=JSON.parse((event as MessageEvent).data);if(alive&&selectedId.current===id)setRecord(current=>current?.status==='investigating'&&(stage.revision==null||stage.revision===current.revision)?{...current,stage:stage.stage,progress_message:stage.message}:current)}catch{update()}
     });
     events.addEventListener('error',update);
     return()=>{alive=false;clearTimeout(timer);events.close()};
   },[id]);
   async function submit(path:string, body:Json, done:(r:Json)=>void){
-    if(busy)return;const signature=path+JSON.stringify(body);if(key.current?.signature!==signature)key.current={signature,value:crypto.randomUUID()};
+    if(submitting.current)return;submitting.current=true;const signature=path+JSON.stringify(body);if(key.current?.signature!==signature)key.current={signature,value:crypto.randomUUID()};
     setBusy(true);setError('');
     let result:Json;
     try{
       result=await api(path,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key.current.value},body:JSON.stringify(body)});
     }catch(e){
-      setError((e as Error).message);setBusy(false);void refresh().catch(()=>{});return;
+      setError((e as Error).message);submitting.current=false;setBusy(false);setPendingDecision('');void refresh().catch(()=>{});return;
     }
     key.current=undefined;
     if(result.investigation_id===selectedId.current){
-      setRecord(current=>current?{...current,status:result.status||'queued',current_action:null}:current);
+      setRecord(current=>current?{...current,status:result.status||'queued',revision:result.revision??current.revision,progress_message:null,current_action:null}:current);
     }
-    done(result);setBusy(false);
+    done(result);submitting.current=false;setBusy(false);setPendingDecision('');
     void refresh(result.investigation_id||id,true).catch(e=>setError((e as Error).message));
   }
   function ask(value=question){
-    const q=value.trim();if(!q)return;
+    const q=value.trim();
+    if(!q||submitting.current||(id?record?.status!=='completed':!config))return;
     if(!id){const body:Json={question:q,dataset_id:config?.dataset_id};if(service)body.service_hint=service;if(time)body.incident_time=new Date(time).toISOString();void submit('investigations',body,r=>{setId(r.investigation_id);setQuestion('')})}
     else void submit(`investigations/${id}/turns`,{question:q},()=>setQuestion(''));
   }
@@ -133,7 +141,7 @@ function App(){
       ||(action?.type==='report_review'&&value==='edit_and_approve'))&&!response.trim();
   }
   function review(decision:string){
-    if(!action||!record)return;const base={expected_revision:record.revision};let endpoint='',body:Json=base;
+    if(!action||!record||submitting.current||decisionDisabled(decision))return;const base={expected_revision:record.revision};let endpoint='',body:Json=base;
     switch(action.type){case 'clarification':endpoint='clarifications';body={...base,response};break;
       case 'followup_consent':endpoint='followup-decisions';body={...base,decision};break;
       case 'remediation_review':endpoint='remediation-reviews';body={...base,proposal_id:action.proposal_id,decision,comment:response||null,confirmation_runbook_id:confirmation||null};break;
@@ -141,9 +149,25 @@ function App(){
       case 'runbook_publication':endpoint='runbook-publications';body={...base,decision};break;
       case 'report_review':endpoint='report-reviews';body={...base,report_id:action.report_id,decision,...(decision==='edit_and_approve'?{edited_text:response}:{})};break;
       case 'confirm_report_edit':endpoint='report-confirmations';body={...base,report_id:action.report_id,decision};break;default:return}
+    setPendingDecision(decision);
     void submit(`investigations/${id}/${endpoint}`,body,()=>{setResponse('');setConfirmation('')});
   }
-  function openSource(eventId:string,turnId?:string){const suffix=turnId?'?turn_id='+encodeURIComponent(turnId):'';api(`investigations/${id}/evidence/${encodeURIComponent(eventId)}${suffix}`).then(data=>{setSource(data.item);setDialog('source')}).catch(e=>setError(e.message))}
+  async function openSource(eventId:string,turnId?:string){
+    sourceRequest.current?.abort();
+    const controller=new AbortController();
+    sourceRequest.current=controller;
+    const preview=pages.current.turn===turnId?pages.current.items.find(item=>item.event_id===eventId):undefined;
+    setSource(preview);setSourcePending(true);setSourceError('');setDialog('source');
+    const suffix=turnId?'?turn_id='+encodeURIComponent(turnId):'';
+    try{
+      const data=await api(`investigations/${id}/evidence/${encodeURIComponent(eventId)}${suffix}`,{signal:controller.signal});
+      if(!controller.signal.aborted)setSource(data.item);
+    }catch(e){
+      if(!controller.signal.aborted)setSourceError((e as Error).message);
+    }finally{
+      if(!controller.signal.aborted)setSourcePending(false);
+    }
+  }
   async function loadMoreEvidence(){
     const prior=pages.current;if(!prior.next||prior.id!==id)return;
     try{const next=await api(`investigations/${id}/evidence?limit=100&cursor=${encodeURIComponent(prior.next)}`);
@@ -179,13 +203,13 @@ function App(){
         {active&&record?.status==='completed'&&<p className="sr-only" role="status">completed</p>}
         {record?.status==='recovery_required'&&<p className="status-error" role="status">Recovery review is required before this investigation can continue.</p>}
         {record?.status==='failed'&&<p className="status-error" role="status">The investigation could not finish. {record.error_code==='MODEL_UNAVAILABLE'?'The model service is unavailable.':'Please start a new chat or contact the operator.'}</p>}
-        {action&&<section className="box review-card"><div className="boxHead"><h2>{labels[action.type]||'Review required'}</h2></div>{action.question&&<p>{action.question}</p>}{action.type==='remediation_review'&&<p>Your decision is recorded for review. No remediation steps are executed automatically.</p>}{action.message&&<p>{action.message}</p>}{action.warning&&<p>{action.warning}</p>}{action.title&&<h3>{action.title}</h3>}{action.procedure&&<p className="reportText">{action.procedure}</p>}{action.edited_text&&<p className="reportText">{action.edited_text}</p>}{action.supporting_services?.length>0&&<p>Services: {action.supporting_services.join(', ')}</p>}{action.runbook&&<><h3>{action.runbook.title||action.runbook.id}</h3><p>{action.runbook.id} · {action.runbook.risk||'risk not specified'}</p>{Array.isArray(action.runbook.steps)&&<ol>{action.runbook.steps.map((step:string,i:number)=><li key={i}>{step}</li>)}</ol>}</>}{action.report?.text&&<p className="reportText">{action.report.text}</p>}{action.type==='remediation_review'&&String(action.runbook?.risk||'').toLowerCase()==='high'&&<label>Type runbook ID to approve<input aria-label="Runbook ID confirmation" value={confirmation} onChange={e=>setConfirmation(e.target.value)}/></label>}{['clarification','remediation_review','runbook_gap','report_review'].includes(action.type)&&<label>{action.type==='clarification'?'Your answer':'Add a comment or edit'}<textarea aria-label="Decision text" value={response} onChange={e=>setResponse(e.target.value)}/></label>}<div className="actions">{(choices[action.type]||[]).map(([value,label])=><button className={'control '+(value==='approved'||value==='approve'||value==='submit'?'primary':'')} key={value} disabled={decisionDisabled(value)} onClick={()=>review(value)}>{label}</button>)}</div></section>}
+        {action&&<section className="box review-card"><div className="boxHead"><h2>{labels[action.type]||'Review required'}</h2></div>{action.question&&<p>{action.question}</p>}{action.type==='remediation_review'&&<p>Your decision is recorded for review. No remediation steps are executed automatically.</p>}{action.message&&<p>{action.message}</p>}{action.warning&&<p>{action.warning}</p>}{action.title&&<h3>{action.title}</h3>}{action.procedure&&<p className="reportText">{action.procedure}</p>}{action.edited_text&&<p className="reportText">{action.edited_text}</p>}{action.supporting_services?.length>0&&<p>Services: {action.supporting_services.join(', ')}</p>}{action.runbook&&<><h3>{action.runbook.title||action.runbook.id}</h3><p>{action.runbook.id} · {action.runbook.risk||'risk not specified'}</p>{Array.isArray(action.runbook.steps)&&<ol>{action.runbook.steps.map((step:string,i:number)=><li key={i}>{step}</li>)}</ol>}</>}{action.report?.text&&<p className="reportText">{action.report.text}</p>}{action.type==='remediation_review'&&String(action.runbook?.risk||'').toLowerCase()==='high'&&<label>Type runbook ID to approve<input aria-label="Runbook ID confirmation" value={confirmation} onChange={e=>setConfirmation(e.target.value)}/></label>}{['clarification','remediation_review','runbook_gap','report_review'].includes(action.type)&&<label>{action.type==='clarification'?'Your answer':'Add a comment or edit'}<textarea aria-label="Decision text" value={response} onChange={e=>setResponse(e.target.value)}/></label>}<div className="actions">{(choices[action.type]||[]).map(([value,label])=><button className={'control '+(value==='approved'||value==='approve'||value==='submit'?'primary':'')} key={value} aria-busy={pendingDecision===value} disabled={decisionDisabled(value)} onClick={()=>review(value)}>{pendingDecision===value?'Submitting…':label}</button>)}</div></section>}
       </div></div><div id="home" className={active ? "" : "wrap"}><div id="intro"><div id="weave"><Weave/></div><h1><label htmlFor="question">What are we investigating?</label></h1></div>
-        {error&&<div className="status-error" role="alert">{error}</div>}<form id="composer" onSubmit={e=>{e.preventDefault();ask()}}><textarea id="question" aria-label="Incident question" rows={1} maxLength={8000} value={question} onChange={e=>setQuestion(e.target.value)} placeholder={active?'Ask a follow-up…':'Ask about a service, error, or incident…'} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();ask()}}}/><div className="composeFoot"><span className="context"><Icon name="data"/>{active?'Current investigation':'OCI investigation'}</span>{!active&&<details className="scope-settings"><summary>Time and service</summary><div><label>Incident time<input type="datetime-local" value={time} onChange={e=>setTime(e.target.value)}/></label><label>Service<select value={service} onChange={e=>setService(e.target.value)}><option value="">Choose automatically</option>{config?.services?.map((s:string)=><option key={s}>{s}</option>)}</select></label></div></details>}<button id="send" className="btn btn--primary" type="submit" aria-label="Send" title="Send message" disabled={busy||!question.trim()||(!id&&!config)||(!!id&&record?.status!=='completed')}><Icon name="send"/></button></div></form>
+        {error&&<div className="status-error" role="alert">{error}</div>}<form id="composer" onSubmit={e=>{e.preventDefault();ask()}}><textarea id="question" aria-label="Incident question" rows={1} maxLength={8000} value={question} onChange={e=>setQuestion(e.target.value)} placeholder={active?'Ask a follow-up…':'Ask about a service, error, or incident…'} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&!e.repeat){e.preventDefault();ask()}}}/><div className="composeFoot"><span className="context"><Icon name="data"/>{active?'Current investigation':'OCI investigation'}</span>{!active&&<details className="scope-settings"><summary>Time and service</summary><div><label>Incident time<input type="datetime-local" value={time} onChange={e=>setTime(e.target.value)}/></label><label>Service<select value={service} onChange={e=>setService(e.target.value)}><option value="">Choose automatically</option>{config?.services?.map((s:string)=><option key={s}>{s}</option>)}</select></label></div></details>}<button id="send" className="btn btn--primary" type="submit" aria-label="Send" title="Send message" disabled={busy||!question.trim()||(!id&&!config)||(!!id&&record?.status!=='completed')}><Icon name="send"/></button></div></form>
         <div id="suggestions">{starters.map(([text,icon])=><button className="starter" key={text} onClick={()=>{setQuestion(text);document.getElementById('question')?.focus()}}><Icon name={icon}/>{text}<Icon name="right"/></button>)}</div>
       </div></section></main></div>
     <dialog id="sheet" ref={sheet} onClose={()=>setDialog('')}><div className="sheetHead"><h2 id="dialogTitle">{dialog==='source'?'Original source':dialog==='search'?'Search chats':dialog==='reports'?'Incident reports':'Investigation report'}</h2><button className="icon" onClick={()=>setDialog('')} aria-label={dialog==='source'?'Close source':'Close'}><Icon name="close"/></button></div><div className="sheetBody">
-      {dialog==='source'&&source&&<><h3>{source.message}</h3><dl className="fields">{[['Service',source.service],['Time',source.original_timestamp||source.timestamp],['Level',source.level],['Trace',source.trace_id],['Source',source.source_ref?.object_key],['Line',source.source_ref?.line_number],['Event ID',source.event_id]].filter(([,v])=>v!=null).map(([k,v])=><React.Fragment key={String(k)}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}</dl>{source.fields&&Object.keys(source.fields).length>0&&<details><summary>Record fields</summary><dl className="fields">{Object.entries(source.fields).map(([k,v])=><React.Fragment key={k}><dt>{nice(k)}</dt><dd>{typeof v==='object'?JSON.stringify(v):String(v)}</dd></React.Fragment>)}</dl></details>}</>}
+      {dialog==='source'&&sourcePending&&<p role="status">Loading original record…</p>}{dialog==='source'&&sourceError&&<p role="alert">{sourceError}</p>}{dialog==='source'&&source&&<><h3>{source.message}</h3><dl className="fields">{[['Service',source.service],['Time',source.original_timestamp||source.timestamp],['Level',source.level],['Trace',source.trace_id],['Source',source.source_ref?.object_key],['Line',source.source_ref?.line_number],['Event ID',source.event_id]].filter(([,v])=>v!=null).map(([k,v])=><React.Fragment key={String(k)}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}</dl>{source.fields&&Object.keys(source.fields).length>0&&<details><summary>Record fields</summary><dl className="fields">{Object.entries(source.fields).map(([k,v])=><React.Fragment key={k}><dt>{nice(k)}</dt><dd>{typeof v==='object'?JSON.stringify(v):String(v)}</dd></React.Fragment>)}</dl></details>}</>}
       {dialog==='search'&&<><label htmlFor="chat-search">Find a conversation</label><input id="chat-search" value={search} onChange={e=>setSearch(e.target.value)} autoFocus/>{items.filter(item=>(item.question||'').toLowerCase().includes(search.toLowerCase())).map(item=><button className="entry" key={item.investigation_id} onClick={()=>{setId(item.investigation_id);setDialog('')}}><Icon name="wave"/><span><b>{item.question||'Investigation'}</b><small>{nice(item.status)}</small></span><Icon name="right"/></button>)}</>}
       {dialog==='reports'&&<>{items.filter(item=>item.report).map(item=><button className="entry" key={item.investigation_id} onClick={()=>{setId(item.investigation_id);setDialog('')}}><Icon name="file"/><span><b>{item.question||'Investigation'}</b><small>{nice(item.status)}</small></span><Icon name="right"/></button>)}{!items.some(item=>item.report)&&<p>No reports yet.</p>}</>}
       {dialog==='report'&&selectedReport&&<>{reportTurns.length>1&&<label>Investigation <select aria-label="Report investigation" value={reportTurn?.turn_id||''} onChange={e=>setReportTurnId(e.target.value)}>{reportTurns.map(turn=><option key={turn.turn_id} value={turn.turn_id}>{turn.question}</option>)}</select></label>}<p className="muted">{nice(reportTurn?.snapshot?.report_review?.decision||'draft')}</p><p className="reportText">{selectedReport.text}</p><div className="refs">{(selectedReport.cited_event_ids||[]).map((eventId:string,i:number)=><button className="cite" key={eventId} onClick={()=>openSource(eventId,reportTurn?.turn_id)}>Source {i+1}</button>)}</div><div className="actions"><a className="control" href={`/api/v1/investigations/${encodeURIComponent(id)}/report.pdf${reportTurn?'?turn_id='+encodeURIComponent(reportTurn.turn_id):''}`} download="PayLoom-incident.pdf">Download PDF</a></div></>}

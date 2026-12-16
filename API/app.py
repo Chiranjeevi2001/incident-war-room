@@ -383,7 +383,8 @@ async def recovery_decision(investigator, thread_id, pending):
 async def run_record(app, investigation_id, recovering=False):
     st = app.state.store
     row = await worker_db_call(st.get, investigation_id)
-    if not row:
+    if not row or row["status"] not in {"queued", "investigating"}:
+        app.state.tasks.pop(investigation_id, None)
         return
     try:
         pending = json.loads(row["pending"]) if isinstance(row.get("pending"), str) else row.get("pending")
@@ -400,7 +401,9 @@ async def run_record(app, investigation_id, recovering=False):
                 await worker_db_call(st.append_event, investigation_id, "error", {"code":"ACTION_OUTCOME_UNKNOWN", "message":"Investigation requires recovery review"})
                 return
         await worker_db_call(st.set_status, investigation_id, "investigating")
-        await worker_db_call(st.append_event, investigation_id, "status", {"status":"investigating", "message":"Investigation started"})
+        await worker_db_call(st.append_event, investigation_id, "status", {
+            "status":"investigating", "message":"Applying decision" if pending else "Investigation started"
+        })
         app.state.investigator.graph  # retain a clear dependency check before processing
         # The callback is attached per application graph; it emits only allowlisted stage labels.
         if pending:
@@ -619,6 +622,7 @@ async def create_turn(investigation_id: str, body: FollowupRequest, request: Req
                "question": body.question, "incident_time": body.incident_time.isoformat() if body.incident_time else state.get("incident_time") or previous.get("incident_time"),
                "timezone": body.timezone or previous.get("timezone"), "service_hint": body.service_hint or previous.get("service_hint")}
     payload['followup_explicit_time'] = body.incident_time is not None
+    payload['followup_explicit_service'] = body.service_hint is not None
     target = citation_target(body.question, state) if not (body.incident_time or body.service_hint) else None
     if target:
         payload['citation_lookup_id'] = target
@@ -666,7 +670,7 @@ async def source_evidence(investigation_id: str, event_id: str, request: Request
         raise StoreError("NOT_FOUND", "Investigation not found")
     state = json.loads(row["state"]) if isinstance(row.get("state"), str) else row.get("state") or {}
     if turn_id is not None:
-        turn = next((item for item in await asyncio.to_thread(st.turns, investigation_id) if item["turn_id"] == turn_id), None)
+        turn = next(iter(await asyncio.to_thread(st.turns, investigation_id, turn_id)), None)
         if not turn:
             raise StoreError("NOT_FOUND", "Turn not found")
         state = turn["state"]

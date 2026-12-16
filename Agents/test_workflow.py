@@ -266,8 +266,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         thread,_=await app.start(request)
         config={'configurable':{'thread_id':thread}}
         snapshot=await app.graph.aget_state(config)
-        await app.resume(thread,{'proposal_id':snapshot.values['proposal_id'],'decision':'approved'})
-        snapshot=await app.graph.aget_state(config)
+        self.assertEqual(snapshot.interrupts[0].value['type'], 'report_review')
         self.assertIn('312',snapshot.values['report'].text)
         self.assertEqual(snapshot.values['aggregate']['value'],312)
 
@@ -728,7 +727,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.app.graph = __import__("Agents.graph", fromlist=["build_graph"]).build_graph(
             agent=agent, guardrails=Guard(), evidence=Evidence(), processing=Processing(),
             policy=self.app.policy, checkpointer=self.app.graph.checkpointer)
-        state = IncidentState(incident_id="INC-7", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
+        state = IncidentState(incident_id="INC-7", search_retries=2, owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
         thread, _ = await self.app.start(state)
         snapshot = await self.app.graph.aget_state({"configurable": {"thread_id": thread}})
         self.assertEqual(agent.analyses, 3)
@@ -792,7 +791,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.app.graph = __import__("Agents.graph", fromlist=["build_graph"]).build_graph(
             agent=agent, guardrails=Guard(), evidence=source, processing=RoundProcessing(),
             policy=self.app.policy, checkpointer=self.app.graph.checkpointer)
-        state = IncidentState(incident_id="INC-followup", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
+        state = IncidentState(search_retries=2, incident_id="INC-followup", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
         thread, _ = await self.app.start(state)
         snapshot = await self.app.graph.aget_state({"configurable": {"thread_id": thread}})
         self.assertEqual(agent.timelines, [{"event-1"}, {"event-1", "event-2"}])
@@ -819,7 +818,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.app.graph = __import__("Agents.graph", fromlist=["build_graph"]).build_graph(
             agent=RetryOnceAgent(), guardrails=Guard(), evidence=VanishingEvidence(), processing=Processing(),
             policy=self.app.policy, checkpointer=self.app.graph.checkpointer)
-        state = IncidentState(incident_id="INC-vanish", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
+        state = IncidentState(search_retries=2, incident_id="INC-vanish", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
         with self.assertRaisesRegex(PermissionError, "prior evidence"):
             await self.app.start(state)
 

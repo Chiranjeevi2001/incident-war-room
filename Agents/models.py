@@ -134,6 +134,7 @@ class FollowupRoute(BaseModel):
     needs_investigation: bool
     reason: str = Field(min_length=1, max_length=500)
     new_scope: bool = False
+    context_answer: Report | None = None
 
 
 class PriorDecision(BaseModel):
@@ -156,7 +157,9 @@ class IncidentState(BaseModel):
     answer_kind: str | None = None
     followup_new_scope: bool = False
     followup_explicit_time: bool = False
+    followup_explicit_service: bool = False
     followup_declined: bool = False
+    followup_draft: Report | None = None
     incident_time: AwareDatetime | None = None
     timezone: str | None = None
     service_hint: str | None = None
@@ -164,6 +167,7 @@ class IncidentState(BaseModel):
     clarification_question: str | None = None
     clarification_response: str | None = None
     retrieval_plan: Plan | None = None
+    search_retries: int = Field(default=0, ge=0, le=2)
     investigation_round: int = Field(default=0, ge=0, le=2)
     candidates: list[Chunk] = Field(default_factory=list)
     ranked_chunks: list[Chunk] = Field(default_factory=list)

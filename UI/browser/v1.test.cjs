@@ -36,6 +36,7 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
     let turns=[{turn_id:'t1',sequence:1,status:'completed',question:'Why did payments fail?',snapshot:{report:{text:'Fixture finding.',cited_event_ids:['E1']},coverage:{status:'complete'}}}];
     const sent=[], createKeys=[], reads=[];
     let failValidationOnce=true;
+    let releaseSource, releaseReview;
     await page.route('**/api/v1/**', async route => {
       const req=route.request(), url=new URL(req.url()), endpoint=url.pathname.replace('/api/v1/','');
       if(req.method()==='GET') reads.push(endpoint);
@@ -52,7 +53,10 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
       if (endpoint === 'investigations') return send({items:[{investigation_id:'i',question:'Why did payments fail?',status,report:turns[turns.length-1].snapshot.report}]});
       if (endpoint.endsWith('/report.pdf')) return route.continue();
       if (endpoint.endsWith('/events')) return route.fulfill({status:200,contentType:'text/event-stream',body:': heartbeat\n\n'});
-      if (endpoint.endsWith('/evidence/E1')) return send({item:{event_id:'E1',service:'payments-svc',message:'Original source record'}});
+      if (endpoint.endsWith('/evidence/E1')) {
+        await new Promise(resolve=>{releaseSource=resolve});
+        return send({item:{event_id:'E1',service:'payments-svc',message:'Original source record'}});
+      }
       if (endpoint.endsWith('/evidence')) return url.searchParams.has('cursor')
         ? send({items:[{event_id:'E2',service:'ledger-svc',message:'Additional source event',level:'INFO',timestamp:'2026-12-15T02:01:00Z'}],next_cursor:null})
         : send({items:[{event_id:'E1',service:'payments-svc',message:'Selected payment event',level:'ERROR',timestamp:'2026-12-15T02:00:00Z'}],next_cursor:'1'});
@@ -63,7 +67,7 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
         return send({investigation_id:'i'});
       }
       if (endpoint.endsWith('/turns')) return send({items:turns});
-      if (endpoint.endsWith('/remediation-reviews')) { sent.push(req.postDataJSON()); status='completed'; action=null; turns[1].status='completed'; turns[1].snapshot.report={text:'The selected ledger records are insufficient to establish missing entries.'}; return send({investigation_id:'i'}); }
+      if (endpoint.endsWith('/remediation-reviews')) { sent.push(req.postDataJSON()); await new Promise(resolve=>{releaseReview=resolve}); status='completed'; action=null; turns[1].status='completed'; turns[1].snapshot.report={text:'The selected ledger records are insufficient to establish missing entries.'}; return send({investigation_id:'i'}); }
       if (['clarifications','solutions','runbook-publications','report-reviews','report-confirmations','followup-decisions'].some(name => endpoint.endsWith('/'+name))) {
         sent.push(req.postDataJSON()); status='completed'; action=null; return send({investigation_id:'i'});
       }
@@ -89,8 +93,10 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
     await download.waitFor();
     assert.match(await download.getAttribute('href'), /report\.pdf\?turn_id=t1$/);
     const downloaded=page.waitForEvent('download');
+    const postsBeforeDownload=sent.length;
     await download.click();
     const saved=await downloaded;
+    assert.equal(sent.length,postsBeforeDownload);
     assert.match(saved.suggestedFilename(),/\.pdf$/i);
     assert.equal(fs.readFileSync(await saved.path()).subarray(0,4).toString(),'%PDF');
     await page.getByRole('button',{name:'Close',exact:true}).click();
@@ -106,6 +112,10 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
     await page.getByRole('button',{name:'Timeline',exact:true}).click();
     if (process.env.PAYLOOM_BROWSER_SCREENSHOT) await page.screenshot({path:process.env.PAYLOOM_BROWSER_SCREENSHOT});
     await page.getByRole('button',{name:'Source 1'}).click();
+    await page.getByRole('dialog').getByText('Loading original record…').waitFor();
+    assert.equal(await page.getByRole('dialog').getByText('Selected payment event').isVisible(),true);
+    assert.equal(typeof releaseSource,'function');
+    releaseSource();
     await page.getByText('Original source record').waitFor();
     await page.getByRole('button',{name:'Close source'}).click();
     await page.reload();
@@ -115,6 +125,10 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
     assert.equal(await page.getByRole('button',{name:'Approve',exact:true}).isDisabled(),true);
     await page.getByLabel('Runbook ID confirmation').fill('RB-15');
     await page.getByRole('button',{name:'Approve',exact:true}).click();
+    await page.getByRole('button',{name:'Submitting…'}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'Submitting…'}).getAttribute('aria-busy'),'true');
+    assert.equal(typeof releaseReview,'function');
+    releaseReview();
     await page.waitForFunction(() => document.body.textContent.includes('completed'));
     await page.getByText('The selected ledger records are insufficient to establish missing entries.').waitFor();
     assert.equal(sent[1].question,'Did the ledger miss entries?');
