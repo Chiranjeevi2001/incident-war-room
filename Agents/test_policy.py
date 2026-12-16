@@ -30,11 +30,13 @@ class SearchWindowTests(unittest.TestCase):
         self.assertEqual(result.end, previous.end + timedelta(minutes=15))
         self.assertEqual(result.minutes, 360)
 
-    def test_rejects_combined_window_over_limit_or_outside_policy(self):
+    def test_narrows_combined_window_over_limit_and_rejects_outside_policy(self):
         a = Window(start="2026-12-14T00:00:00Z", end="2026-12-14T04:00:00Z")
         b = Window(start="2026-12-14T03:00:00Z", end="2026-12-14T07:00:00Z")
-        with self.assertRaisesRegex(ValueError, "six hours"):
-            expand_followup_window(a, b, self.policy, 1)
+        narrowed = expand_followup_window(a, b, self.policy, 1)
+        self.assertLessEqual(narrowed.minutes, 360)
+        self.assertLessEqual(narrowed.start, a.start)
+        self.assertGreaterEqual(narrowed.end, a.end)
         outside = Window(start="2026-12-13T23:59:00Z", end="2026-12-14T01:00:00Z")
         with self.assertRaises(PermissionError):
             expand_followup_window(a, outside, self.policy, 1)

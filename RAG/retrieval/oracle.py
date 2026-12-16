@@ -85,8 +85,11 @@ class OracleEvidenceStore:
         return DatasetInfo(
             dataset_id=dataset_id, model=cfg.get("model", ""), dimensions=int(cfg.get("dimensions", 0)),
             region=cfg.get("embedding_region", ""), services=cfg.get("services", []), window=window,
-            coverage_verified=(cfg.get("version") == "payloom-inc001-ingest-v1"
-                               and cfg.get("selection") == "exact slice before chunking"),
+            coverage_verified=((cfg.get("version"), cfg.get("selection")) in {
+                ("payloom-inc001-ingest-v1", "exact slice before chunking"),
+                ("payloom-multiwindow-ingest-v1", "exact disjoint slices before chunking")}
+                and (cfg.get("version") != "payloom-multiwindow-ingest-v1" or bool(cfg.get("coverage_windows")))),
+            coverage_windows=cfg.get("coverage_windows") or [],
         )
 
     @staticmethod

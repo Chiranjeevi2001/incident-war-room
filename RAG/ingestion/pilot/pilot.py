@@ -49,7 +49,7 @@ def cloud():
     return SimpleNamespace(config=cfg, signer=signer, dest=dest)
 
 
-def source_manifest(storage, dest, day):
+def source_manifest(storage, dest, day, services=sample.SERVICES):
     ns, bucket = dest["namespace"], dest["bucket"]
     info = storage.get_bucket(ns, bucket).data
     if (info.id, info.compartment_id, info.namespace, info.name) != (
@@ -57,7 +57,7 @@ def source_manifest(storage, dest, day):
     ):
         raise ValueError("Unexpected Object Storage bucket identity")
     selected = []
-    for service in sample.SERVICES:
+    for service in services:
         key = f"synthetic/payloom/{service}/{day.isoformat()}_log.jsonl"
         cursor = None
         matches = []
@@ -99,41 +99,53 @@ def incident_window(day):
     return datetime.combine(day, time(1, 45), IST), datetime.combine(day, time(2, 15), IST)
 
 
-def run(day, work, tokenizer_path):
+def evaluation_windows(day):
+    """Exact slices around four incidents and a normal-traffic control."""
+    pairs = [((1, 40), (2, 40)), ((4, 40), (5, 20)), ((8, 55), (9, 35)),
+             ((14, 10), (14, 50)), ((19, 40), (20, 20))]
+    return [(datetime.combine(day, time(*left), IST), datetime.combine(day, time(*right), IST)) for left, right in pairs]
+
+
+def run(day, work, tokenizer_path, *, evaluation=False):
     import oci
     from tokenizers import Tokenizer
     from . import audit
 
-    start, end = incident_window(day)
-    config = sample.embedding_config(tokenizer_path, start, end)
+    windows = evaluation_windows(day) if evaluation else None
+    start, end = (windows[0][0], windows[-1][1]) if windows else incident_window(day)
+    services = sample.ALL_SERVICES if evaluation else sample.SERVICES
+    config = sample.embedding_config(tokenizer_path, start, end, services=services, windows=windows)
     tok = Tokenizer.from_file(str(tokenizer_path))
     tok.no_padding()
     tok.no_truncation()
     region = cloud()
     options = {"signer": region.signer} if region.signer else {}
     storage = oci.object_storage.ObjectStorageClient(region.config, **options)
-    manifest = source_manifest(storage, region.dest, day)
+    manifest = source_manifest(storage, region.dest, day, services)
     sources, events = [], []
     for item in manifest:
-        source, selected = sample.read_object(storage, region.dest, item, day, start, end)
+        source, selected = sample.read_object(storage, region.dest, item, day, start, end, windows=windows)
         sources.append(source)
         events.extend(selected)
-    if len(events) > 5000:
-        raise ValueError("This incident pilot supports at most 5,000 selected events")
+    event_limit = 50000 if evaluation else 5000
+    if len(events) > event_limit:
+        raise ValueError(f"This import supports at most {event_limit:,} selected events")
     chunks = sample.build_chunks(events, lambda text: len(tok.encode(text, add_special_tokens=False).ids))
-    if len(chunks) > 2000:
-        raise ValueError("This incident pilot supports at most 2,000 chunks")
+    chunk_limit = 10000 if evaluation else 2000
+    if len(chunks) > chunk_limit:
+        raise ValueError(f"This import supports at most {chunk_limit:,} chunks")
     with connect() as conn:
         pilot_db.ensure_schema(conn)
         new_vectors = sample.embed_cached(work, region, config, chunks)
         dataset = pilot_db.load_pilot(conn, config, sources, events, chunks)
-        checks = audit.verify(conn, dataset["dataset_id"], sources, events, chunks, start, end)
+        checks = audit.verify(conn, dataset["dataset_id"], sources, events, chunks, start, end, windows=windows)
     return {"dataset": dataset, "new_document_vectors": new_vectors, "audit": checks}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", type=date.fromisoformat, required=True, help="Daily partition date in IST")
+    parser.add_argument("--evaluation", action="store_true", help="Import exact slices covering the four test incidents and a normal-traffic control")
     args = parser.parse_args()
     os.umask(0o077)
     work = Path(required("PAYLOOM_PILOT_WORK")).expanduser().resolve()
@@ -142,7 +154,7 @@ def main():
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     if work.stat().st_mode & 0o077 or work.stat().st_uid != os.getuid():
         raise ValueError("Use a checkpoint directory owned by and accessible only to the loader user")
-    receipt = run(args.date, work, Path(required("PAYLOOM_TOKENIZER_PATH")).expanduser())
+    receipt = run(args.date, work, Path(required("PAYLOOM_TOKENIZER_PATH")).expanduser(), evaluation=args.evaluation)
     payload = json.dumps(receipt, indent=2, allow_nan=False)
     with NamedTemporaryFile(mode="w", dir=work, delete=False, encoding="utf-8") as stream:
         temp_path = Path(stream.name)

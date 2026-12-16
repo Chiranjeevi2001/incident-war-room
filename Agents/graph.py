@@ -3,6 +3,7 @@ import json
 import inspect
 import logging
 import os
+import re
 import asyncio
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -23,6 +24,55 @@ from .runbook_catalog import publish_runbook
 CATALOG = Path(os.getenv("PAYLOOM_RUNBOOK_CATALOG", Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/runbooks.json"))
 SERVICE_MAP = Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/service_map.json"
 logger = logging.getLogger(__name__)
+
+
+def is_count_question(question):
+    return bool(re.search(r'\b(how many|number of|count of|distinct)\b', question, re.IGNORECASE))
+
+
+def aggregate_target(question, events):
+    """Derive a unique event type from the question and already-seen evidence."""
+    if not is_count_question(question):
+        return None
+    field = next((key for noun, key in [('payment','payment_id'),('transaction','transaction_id'),('request','request_id')]
+                  if re.search(r'\b'+noun+r's?\b', question, re.IGNORECASE)), None)
+    if not field:
+        return None
+    def words(value):
+        tokens = re.findall(r'[a-z]+', value.lower())
+        return {('retry' if token in {'retry','retries'} else 'exhaust' if token in {'exhaust','exhausted'} else token)
+                for token in tokens if len(token) >= 4}
+    query = words(question) - {'many','number','count','distinct','payment','payments','transaction','transactions','request','requests','during','afternoon'}
+    candidates = {}
+    for event in events:
+        name = event.fields.get('event')
+        if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_]{1,128}', name)
+                or not event.fields.get(field)):
+            continue
+        key = (event.service, name)
+        candidates[key] = len(query & (words(name) | words(event.service)))
+    ranked = sorted(candidates.items(), key=lambda item: (-item[1], item[0]))
+    if not ranked or ranked[0][1] < 2 or (len(ranked) > 1 and ranked[0][1] == ranked[1][1]):
+        return None
+    return {'service':ranked[0][0][0], 'event_name':ranked[0][0][1], 'field':field}
+
+
+def safe_sampled_count(question, report):
+    """Never present a sampled timeline as a complete distinct-item count."""
+    if is_count_question(question):
+        return Report(text=f'A complete count cannot be established from the sampled evidence for this question: {question[:500]}. The selected source records do not establish the incident-wide total.', cited_event_ids=[])
+    return report
+
+
+def safe_sampled_absence(question, report):
+    """Do not turn a sampled search into an incident-wide absence claim."""
+    yes_no = re.match(r'^\s*(did|does|do|was|were|is|are|has|have|had)\b', question, re.IGNORECASE)
+    uncertainty = re.search(r'\b(insufficient|cannot determine|can.t determine|not enough|unable to determine|no evidence (?:in|from) (?:the )?selected)\b', report.text, re.IGNORECASE)
+    denial = re.search(r"\b(did not|didn't|does not|doesn't|were not|was not|never|no|none)\b", report.text, re.IGNORECASE)
+    definitive = re.search(r"\b(did not|didn't|does not|doesn't|were not|was not|never|none)\b", report.text, re.IGNORECASE)
+    if yes_no and denial and (definitive or not uncertainty):
+        return Report(text=f'The selected evidence is insufficient to answer: {question[:500]}. A complete scoped check is needed before ruling out missing records or failures.', cited_event_ids=[])
+    return report
 
 
 def model_evidence(events, required_ids=(), budget=14000):
@@ -53,6 +103,10 @@ def model_evidence(events, required_ids=(), budget=14000):
 
     selected, length, per_signal = [], 2, Counter()
     for event in sorted(events, key=priority):
+        if len(selected) >= 60:
+            if event.event_id in required:
+                raise ValueError("Required evidence exceeds the timeline line budget")
+            continue
         kind = event.fields.get("event")
         signal = (event.service, event.level, kind) if isinstance(kind, str) and kind else None
         is_change = event.service == "deploy-svc" or ("previous" in event.fields and "current" in event.fields)
@@ -71,7 +125,52 @@ def model_evidence(events, required_ids=(), budget=14000):
             per_signal[signal] += 1
         length += size
     selected.sort(key=lambda pair: (pair[0].timestamp, pair[0].event_id))
+    if not required <= {event.event_id for event, _ in selected}:
+        raise ValueError("Required evidence exceeds the model context budget")
     return [item for _, item in selected], len(events) - len(selected)
+
+
+def measured_changes(timeline):
+    """Highlight paired measurements already present in the bounded timeline."""
+    selected = []
+    for item in timeline:
+        fields = item.get('fields') or {}
+        pairs = {}
+        for key, value in fields.items():
+            if not isinstance(key, str) or len(key) > 64 or not key.startswith('baseline_') or type(value) not in (int, float):
+                continue
+            other = 'observed_' + key[len('baseline_'):]
+            if type(fields.get(other)) in (int, float):
+                pairs[key], pairs[other] = value, fields[other]
+                if len(pairs) >= 8:
+                    break
+        event_type = fields.get('event')
+        if pairs and isinstance(event_type, str) and re.fullmatch(r'[A-Za-z0-9_]{1,128}', event_type):
+            selected.append({'event_id':item['event_id'], 'service':item['service'],
+                             'timestamp':item['timestamp'], 'event_type':event_type, 'measurements':pairs})
+        if len(selected) == 5:
+            break
+    return selected
+
+
+def include_relevant_measurements(question, timeline, report):
+    """Add directly observed paired measurements without asserting causation."""
+    stop = {'what','when','where','which','during','about','does','were','have','this','that','from','with','slow'}
+    terms = {word for word in re.findall(r'[a-z]{4,}', question.lower()) if word not in stop}
+    if not terms:
+        return report
+    for item in measured_changes(timeline):
+        event_terms = set(re.findall(r'[a-z]{4,}', (item['event_type']+' '+item['service']).lower()))
+        if not terms & event_terms:
+            continue
+        pairs = item['measurements']
+        if not any(pairs[key] != pairs.get('observed_'+key[len('baseline_'):]) for key in pairs if key.startswith('baseline_')):
+            continue
+        observation = ', '.join(f'{key}={value}' for key, value in pairs.items())
+        label = item['event_type'].replace('_',' ') or item['service']
+        text = report.text + f' Related measurement (not independently established as the cause): {label}, {observation}.'
+        return Report(text=text, cited_event_ids=list(dict.fromkeys([*report.cited_event_ids,item['event_id']])))
+    return report
 
 
 def instrument_node(name, fn, on_progress=None):
@@ -152,6 +251,7 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         validate_request(state, policy)
         result = await agent.invoke("commander", {
             "question": state.question, "incident_time": state.incident_time,
+            "prior_questions": state.prior_questions,
             "timezone": state.timezone, "service_hint": state.service_hint,
             "clarification": state.clarification_response, "round": state.investigation_round,
             "prior_plan": state.retrieval_plan.model_dump(mode="json") if state.retrieval_plan else None,
@@ -174,8 +274,14 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
                                         end=resolved_time + timedelta(minutes=15))
         validate_plan(result.plan, policy)
         if state.investigation_round and state.retrieval_plan:
+            prior_window = state.retrieval_plan.window
+            proposed_window = result.plan.window
+            truncated = (max(prior_window.end, proposed_window.end) - min(prior_window.start, proposed_window.start)).total_seconds() > 360 * 60
             result.plan.window = expand_followup_window(state.retrieval_plan.window, result.plan.window, policy, state.investigation_round)
             validate_plan(result.plan, policy)
+            if truncated:
+                return {"incident_time": resolved_time, "retrieval_plan": result.plan, "status": "investigating",
+                        "retrieval_warnings":list(dict.fromkeys([*state.retrieval_warnings, 'Proposed search expansion exceeded the six-hour limit and was narrowed around the previous scope.']))}
         return {"incident_time": resolved_time, "retrieval_plan": result.plan, "status": "investigating"}
 
     async def clarify(state):
@@ -233,6 +339,18 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
                        or not (plan.window.start <= event.timestamp < plan.window.end) for event in verified)):
             raise PermissionError("Timeline or prior evidence is unresolved or outside the current authorized scope")
         warnings = list(state.retrieval_warnings)
+        context_ids = set(state.prior_context_event_ids) - set(ids)
+        if context_ids:
+            context = [Event.model_validate(event.model_dump()) for event in
+                       await evidence.resolve(state.dataset_id, sorted(context_ids), plan, policy)]
+            if (len({event.event_id for event in context}) != len(context)
+                    or any(event.event_id not in context_ids or event.dataset_id != state.dataset_id
+                           or event.service not in policy.services
+                           or not (plan.window.start <= event.timestamp < plan.window.end) for event in context)):
+                raise PermissionError("Reused evidence is outside the current authorized scope")
+            verified.extend(context)
+            if len(context) < len(context_ids):
+                warnings.append("Some earlier evidence is unavailable in the current investigation scope.")
         if batch.selection_truncated:
             warnings.append("The timeline uses a capped selection of evidence groups and their authorized trace siblings.")
         return {"timeline": sorted(verified, key=lambda event: (event.timestamp, event.event_id)),
@@ -246,10 +364,14 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
         changes = [event for event in timeline if event["service"] == "deploy-svc" or
                    ("previous" in event["fields"] and "current" in event["fields"])]
-        result = await agent.invoke("analyst", {"question": state.question, "preceding_changes": changes,
+        result = await agent.invoke("analyst", {"question": state.question, "prior_questions": state.prior_questions, "prior_human_decisions":[d.model_dump() for d in state.prior_human_decisions], "preceding_changes": changes, "measured_changes": measured_changes(timeline),
                                     "timeline": timeline, "coverage": state.coverage, "retrieval_warnings": warnings}, AnalystResult)
         visible_ids = {event["event_id"] for event in timeline}
         validate_citations(result.hypotheses, [event for event in state.timeline if event.event_id in visible_ids])
+        if is_count_question(state.question):
+            result.hypotheses = [item.model_copy(update={'summary':'Sampled records show relevant observations; a complete count requires a scoped aggregate.',
+                'unknowns':['The incident-wide count requires a complete scoped aggregate.'], 'confidence':'low',
+                'confidence_reason':'Sampled records do not establish a total.'}) for item in result.hypotheses]
         return {"hypotheses": result.hypotheses}
 
     async def skeptic(state):
@@ -316,6 +438,9 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
                             "supporting_services": state.runbook_basis_services})
         if not isinstance(answer, dict) or answer.get("proposal_id") != state.proposal_id or answer.get("decision") not in {"approved", "rejected", "changes_requested"}:
             raise ValueError("Invalid review or stale proposal")
+        if (answer.get("decision") == "approved" and str(state.runbook.get("risk", "")).lower() == "high"
+                and answer.get("confirmation_runbook_id") != state.runbook.get("id")):
+            raise ValueError("High-risk approval requires the runbook ID")
         comment = answer.get("comment") or ""
         if comment:
             await guardrails.check(comment)
@@ -364,9 +489,30 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         required = {eid for hypothesis in state.hypotheses for eid in hypothesis.supporting_event_ids}
         timeline, omitted = model_evidence(state.timeline, required)
         warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
-        report = await agent.invoke("scribe", {"question": state.question, "timeline": timeline, "hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "skeptic": state.skeptic_review.model_dump(mode="json") if state.skeptic_review else None, "runbook": state.runbook, "runbook_basis_services": state.runbook_basis_services, "review": state.review, "human_solution": state.human_solution, "coverage": state.coverage, "retrieval_warnings": warnings}, Report)
+        target = aggregate_target(state.question, state.timeline)
+        if target and hasattr(evidence, 'count_distinct'):
+            sample_ids = [item['event_id'] for item in timeline if item['service'] == target['service']
+                          and item['fields'].get('event') == target['event_name']][:3]
+            if sample_ids:
+                try:
+                    aggregate = await evidence.count_distinct(state.dataset_id, state.retrieval_plan, policy, **target)
+                    text = (f"A complete scoped count found {aggregate['value']} distinct {target['field'].replace('_id', '')} IDs "
+                            f"across {aggregate['matched_records']} matching {target['service']} records. "
+                            "The cited records are examples; the aggregate covers the full authorized window.")
+                    await guardrails.check(text)
+                    return {'report':Report(text=text,cited_event_ids=sample_ids), 'report_id':str(uuid4()),
+                            'aggregate':aggregate, 'status':'awaiting_report_review'}
+                except Exception as exc:
+                    logger.warning('scoped aggregate unavailable error_type=%s',type(exc).__name__)
+        report = await agent.invoke("scribe", {"question": state.question, "prior_human_decisions":[d.model_dump() for d in state.prior_human_decisions], "timeline": timeline, "measured_changes":measured_changes(timeline), "hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "skeptic": state.skeptic_review.model_dump(mode="json") if state.skeptic_review else None, "runbook": state.runbook, "runbook_basis_services": state.runbook_basis_services, "review": state.review, "human_solution": state.human_solution, "coverage": state.coverage, "retrieval_warnings": warnings}, Report)
         if not set(report.cited_event_ids) <= {e["event_id"] for e in timeline}:
             raise ValueError("Report cites unknown evidence")
+        if not state.hypotheses:
+            report = Report(text=f'The selected evidence is insufficient to answer: {state.question[:500]}. The search is a sample and cannot rule out other evidence in the requested window.', cited_event_ids=[])
+        elif not is_count_question(state.question):
+            report = include_relevant_measurements(state.question, timeline, report)
+        report = safe_sampled_count(state.question, report)
+        report = safe_sampled_absence(state.question, report)
         await guardrails.check(report.text)
         return {"report": report, "report_id": str(uuid4()), "status": "awaiting_report_review"}
 

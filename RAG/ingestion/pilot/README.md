@@ -12,7 +12,7 @@ python3 -m venv .venv
 python -m pip install -r RAG/ingestion/pilot/requirements.txt
 ```
 
-Download the [pinned WordPiece tokenizer file](https://huggingface.co/sentence-transformers/static-retrieval-mrl-en-v1/resolve/f60985c706f192d45d218078e49e5a8b6f15283a/tokenizer.json) to a local path. The importer verifies its SHA-256. This tokenizer estimates chunk sizes. OCI Cohere Embed 4 computes the document vectors in Ashburn.
+Download the [WordPiece tokenizer file](https://huggingface.co/BAAI/bge-base-en-v1.5/resolve/a5beb1e3e6/tokenizer.json) to a local path. The importer verifies the pinned SHA-256. This tokenizer estimates chunk sizes. OCI Cohere Embed 4 computes the document vectors in Ashburn.
 
 Set environment variables in your shell or local secret manager.
 
@@ -35,6 +35,8 @@ The OCI identity needs source bucket metadata and object read access and permiss
 ```sh
 python -m RAG.ingestion.pilot.pilot --date 2026-12-15
 ```
+
+For an isolated evaluation loader schema, add `--evaluation` to import all eight services in five exact slices around the four planted incidents and a normal-traffic control. The snapshot records each covered interval separately; requests spanning a gap are reported as partial coverage. This mode can incur substantial embedding charges and must use a dedicated test schema.
 
 Choose a date with all six complete daily objects. The command verifies source sizes, ETags and checksums, redacts events using the generator's serializer, and keeps their original one-based line numbers. It groups events by service and clock-aligned two-minute window. Busy windows split around 800 estimated tokens with up to two events carried into the next chunk. An oversized single event stays whole. The embedding request uses `SEARCH_DOCUMENT`, 1,536 FLOAT32 dimensions and truncation disabled.
 

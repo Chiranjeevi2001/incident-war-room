@@ -9,6 +9,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from .graph import build_graph
 from .models import IncidentState
 from .policy import validate_request
+from .guardrails import reject_secret_exfiltration
 
 
 @asynccontextmanager
@@ -16,7 +17,7 @@ async def oracle_checkpointer(connection_string):
     """Keep this context open while graph requests are being processed."""
     allowed_models = [("Agents.models", name) for name in (
         "Window", "Plan", "Chunk", "Event", "Hypothesis", "CommanderResult",
-        "AnalystResult", "SkepticResult", "RunbookResult", "Report", "IncidentState",
+        "AnalystResult", "SkepticResult", "RunbookResult", "Report", "PriorDecision", "IncidentState",
     )]
     serializer = JsonPlusSerializer(allowed_msgpack_modules=allowed_models)
     async with AsyncOracleSaver.from_conn_string(connection_string, serde=serializer) as saver:
@@ -28,6 +29,7 @@ class Investigator:
     def __init__(self, *, agent, guardrails, evidence, processing, policy, checkpointer, on_progress=None):
         self.policy = policy
         self.guardrails = guardrails
+        self.evidence = evidence
         self.graph = build_graph(agent=agent, guardrails=guardrails, evidence=evidence,
                                  processing=processing, policy=policy, checkpointer=checkpointer,
                                  on_progress=on_progress)
@@ -36,11 +38,17 @@ class Investigator:
         validate_request(request, self.policy)
         # LangGraph checkpoints input before its first node. Check text before
         # invoking the graph so rejected content is never checkpointed there.
+        reject_secret_exfiltration(request.question)
         await self.guardrails.check(request.question)
+        for question in request.prior_questions:
+            await self.guardrails.check(question)
         # Only request fields cross the API trust boundary.
         request = IncidentState(
             incident_id=request.incident_id, owner_id=self.policy.principal_id,
             dataset_id=request.dataset_id, question=request.question,
+            prior_questions=request.prior_questions,
+            prior_context_event_ids=request.prior_context_event_ids,
+            prior_human_decisions=request.prior_human_decisions,
             incident_time=request.incident_time, timezone=request.timezone,
             service_hint=request.service_hint, environment=request.environment,
         )
@@ -61,7 +69,7 @@ class Investigator:
         prompt = snapshot.interrupts[0].value
         kind = prompt.get("type") if isinstance(prompt, dict) else None
         allowed_keys = {
-            "remediation_review": {"proposal_id", "decision", "comment"},
+            "remediation_review": {"proposal_id", "decision", "comment", "confirmation_runbook_id"},
             "runbook_gap": {"action", "text"},
             "report_review": {"report_id", "decision", "edited_text", "cited_event_ids", "comment"},
             "confirm_report_edit": {"report_id", "decision"},
@@ -81,6 +89,10 @@ class Investigator:
                     answer.get("proposal_id") != prompt.get("proposal_id") or
                     answer.get("decision") not in {"approved", "rejected", "changes_requested"}):
                 raise ValueError("Invalid review or stale proposal")
+            if kind == "remediation_review" and answer.get("decision") == "approved":
+                runbook = prompt.get("runbook") or {}
+                if str(runbook.get("risk", "")).lower() == "high" and answer.get("confirmation_runbook_id") != runbook.get("id"):
+                    raise ValueError("High-risk approval requires the runbook ID")
             if kind == "report_review" and (
                     answer.get("report_id") != prompt.get("report_id") or
                     answer.get("decision") not in {"approve", "reject", "edit_and_approve"}):

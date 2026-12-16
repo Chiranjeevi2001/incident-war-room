@@ -6,7 +6,7 @@ from pathlib import Path
 from RAG.retrieval.cloud import OCIModels
 from RAG.retrieval.models import RetrievalContext, TimeWindow
 from RAG.retrieval.oracle import OracleEvidenceStore
-from RAG.retrieval.pipeline import _events, search_chunks
+from RAG.retrieval.pipeline import _coverage, _events, search_chunks
 
 from .models import Chunk, Event, EvidenceBatch
 from .policy import validate_plan
@@ -48,3 +48,30 @@ class OracleEvidence:
         events = await asyncio.to_thread(self.store.events, dataset_id, list(set(event_ids)), policy.services, window)
         events = _events(ctx, dataset_id, events, policy.services, window)
         return [Event(**event.model_dump(), original_timestamp=event.timestamp) for event in events]
+
+    async def count_distinct(self, dataset_id, plan, policy, *, service, event_name, field):
+        """Count a vetted source field across all authorized rows, not a sample."""
+        validate_plan(plan, policy)
+        if dataset_id not in policy.dataset_ids or service not in policy.services or service not in plan.services:
+            raise PermissionError('Aggregate is outside the authorized scope')
+        if field not in {'payment_id', 'transaction_id', 'request_id'} or not isinstance(event_name, str) or len(event_name) > 128:
+            raise ValueError('Unsupported aggregate')
+        info = await asyncio.to_thread(self.store.dataset, dataset_id)
+        window = TimeWindow.model_validate(plan.window.model_dump())
+        if _coverage(info, [service], window).status != 'complete_for_requested_scope':
+            raise ValueError('Aggregate coverage is incomplete')
+        from RAG.retrieval.oracle import utc
+        # The only interpolated field comes from the fixed allowlist above.
+        value = f"json_value(record_json, '$.fields.{field}' returning varchar2(256))"
+        sql = (f"SELECT count(*),count({value}),count(distinct {value}) FROM {self.store.table('PLP1_R_EVENTS')} "
+               "WHERE dataset_id=:d AND service_name=:service AND json_value(record_json, '$.fields.event')=:event_name "
+               "AND event_utc>=:window_start AND event_utc<:window_end")
+        rows = await asyncio.to_thread(self.store.read, sql, {'d':dataset_id,'service':service,'event_name':event_name,
+            'window_start':utc(window.start),'window_end':utc(window.end)})
+        if len(rows) != 1:
+            raise ValueError('Aggregate response is unavailable')
+        total, present, distinct = map(int, rows[0])
+        if total == 0 or present != total:
+            raise ValueError('Aggregate field is incomplete')
+        return {'operation':'count_distinct', 'field':field, 'event_name':event_name, 'service':service,
+                'window':window.model_dump(mode='json'), 'matched_records':total, 'value':distinct}
