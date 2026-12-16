@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import timezone
 from typing import Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, field_validator, model_validator
 
 
 class Window(BaseModel):
@@ -25,8 +25,15 @@ class Window(BaseModel):
 class Plan(BaseModel):
     window: Window
     services: list[str] = Field(min_length=1)
-    search_query: str = Field(min_length=1)
+    search_query: str = Field(min_length=1, max_length=8000)
     reason: str = ""
+
+    @field_validator("search_query")
+    @classmethod
+    def query_is_not_blank(cls, value):
+        if not value.strip():
+            raise ValueError("search query must not be blank")
+        return value
 
 
 class Chunk(BaseModel):
@@ -44,12 +51,40 @@ class Event(BaseModel):
     dataset_id: str
     event_id: str
     timestamp: AwareDatetime
+    original_timestamp: str | None = None
     service: str
     level: Literal["INFO", "WARN", "ERROR"]
     trace_id: str | None = None
     message: str
     fields: dict[str, Any] = Field(default_factory=dict)
     source_ref: dict[str, Any]
+
+    @model_validator(mode="after")
+    def original_time_matches(self):
+        if self.original_timestamp is not None:
+            original = TypeAdapter(AwareDatetime).validate_python(self.original_timestamp)
+            if original != self.timestamp:
+                raise ValueError("original timestamp does not match the event timestamp")
+        return self
+
+
+class EvidenceBatch(BaseModel):
+    chunks: list[Chunk] = Field(default_factory=list)
+    coverage: Literal["complete", "partial", "unknown"]
+    truncated: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
+class RankingBatch(BaseModel):
+    chunks: list[Chunk] = Field(default_factory=list)
+    groups: list[dict[str, Any]] = Field(default_factory=list, max_length=12)
+    truncated: bool = False
+    selection_truncated: bool = False
+
+
+class TimelineBatch(BaseModel):
+    events: list[Event] = Field(default_factory=list)
+    selection_truncated: bool = False
 
 
 class Hypothesis(BaseModel):
@@ -63,6 +98,10 @@ class Hypothesis(BaseModel):
 
 class CommanderResult(BaseModel):
     clarification_question: str | None = None
+    resolved_incident_time: AwareDatetime | None = Field(
+        default=None,
+        description="Incident time explicitly provided in the question or clarification, including date and timezone; otherwise null.",
+    )
     plan: Plan | None = None
 
 
@@ -75,6 +114,8 @@ class SkepticResult(BaseModel):
     reason: str
     missing_evidence: list[str] = Field(default_factory=list)
     suggested_next_search: str | None = None
+    supported_hypothesis_index: int | None = Field(default=None, ge=0, strict=True,
+        description="Zero-based supported hypothesis index; required when more than one hypothesis exists.")
 
 
 class RunbookResult(BaseModel):
@@ -91,7 +132,7 @@ class IncidentState(BaseModel):
     incident_id: str
     owner_id: str
     dataset_id: str
-    question: str
+    question: str = Field(min_length=1, max_length=8000)
     incident_time: AwareDatetime | None = None
     timezone: str | None = None
     service_hint: str | None = None
@@ -102,11 +143,15 @@ class IncidentState(BaseModel):
     investigation_round: int = Field(default=0, ge=0, le=2)
     candidates: list[Chunk] = Field(default_factory=list)
     ranked_chunks: list[Chunk] = Field(default_factory=list)
+    ranked_groups: list[dict[str, Any]] = Field(default_factory=list, max_length=12)
+    prior_event_ids: list[str] = Field(default_factory=list)
     timeline: list[Event] = Field(default_factory=list)
     coverage: str = "unknown"
+    retrieval_warnings: list[str] = Field(default_factory=list)
     hypotheses: list[Hypothesis] = Field(default_factory=list)
     skeptic_review: SkepticResult | None = None
     runbook: dict[str, Any] | None = None
+    runbook_basis_services: list[str] = Field(default_factory=list)
     proposal_id: str | None = None
     review_revision_count: int = Field(default=0, ge=0, le=2)
     review: dict[str, Any] | None = None
@@ -116,3 +161,10 @@ class IncidentState(BaseModel):
     report_id: str | None = None
     report_review: dict[str, Any] | None = None
     status: str = "received"
+
+    @field_validator("question")
+    @classmethod
+    def question_is_not_blank(cls, value):
+        if not value.strip():
+            raise ValueError("incident question must not be blank")
+        return value

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from pydantic import ValidationError
 
@@ -138,6 +139,26 @@ def candidate(group, support, impact, level="strong", counter=None):
         signals={k:dict(level=level, reason="Cited observations", event_ids=support) for k in
                  ["specificity", "affected_match", "corroboration", "timing"]},
         supporting_event_ids=support, impact_event_ids=impact, counter_event_ids=counter or [])
+
+
+class OracleBatchTests(unittest.TestCase):
+    def test_large_event_id_lookup_is_batched_and_keeps_all_events_in_order(self):
+        store = OracleEvidenceStore(None)
+        template = fixture_events()[0]
+        ids = [f"{i:064d}" for i in range(644)]
+        calls = []
+
+        def read(_sql, binds):
+            calls.append(len(binds["ids"].encode("utf-8")))
+            return [template.model_copy(update={"event_id": item}) for item in reversed(json.loads(binds["ids"]))]
+
+        store.read = read
+        with patch("RAG.retrieval.oracle.event_from_row", side_effect=lambda row: row):
+            events = store.events("D", ids + ids[:1], [template.service], WINDOW)
+        self.assertGreater(len(calls), 1)
+        self.assertTrue(all(size <= 8000 for size in calls))
+        self.assertEqual({event.event_id for event in events}, set(ids))
+        self.assertEqual(events, sorted(events, key=event_order))
 
 
 class ScopeAndSourceTests(unittest.TestCase):

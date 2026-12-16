@@ -7,7 +7,7 @@ import re
 
 from syntheticDataGenerator.payloom.json_logs import _redact_text, _redact_value
 
-from .models import DatasetInfo, EventEvidence, RetrievedChunk, RetrievalError, TimeWindow
+from .models import DatasetInfo, EventEvidence, RetrievedChunk, RetrievalError, TimeWindow, event_order
 
 
 def utc(value):
@@ -191,7 +191,25 @@ class OracleEvidenceStore:
           WHERE e.dataset_id=:d AND e.event_id IN ({self.ids_sql()})
             AND e.service_name IN ({self.service_sql()})
             AND e.event_utc>=:start_utc AND e.event_utc<:end_utc""" + self.order_sql()
-        return [event_from_row(r) for r in self.read(sql, dict(self.scope(dataset_id, services, window), ids=json.dumps(event_ids)))]
+        # Keep JSON binds bounded: large CLOB binds can fail with ORA-01460 on
+        # some Oracle/driver combinations. Preserve exact events and ordering.
+        batches, batch, size = [], [], 2
+        for event_id in dict.fromkeys(event_ids):
+            encoded_size = len(json.dumps(event_id).encode("utf-8")) + 2
+            if encoded_size > 8000:
+                raise ValueError("Event ID exceeds the supported bind size")
+            if batch and size + encoded_size > 8000:
+                batches.append(batch)
+                batch, size = [], 2
+            batch.append(event_id)
+            size += encoded_size
+        if batch:
+            batches.append(batch)
+        events = []
+        for batch in batches:
+            rows = self.read(sql, dict(self.scope(dataset_id, services, window), ids=json.dumps(batch)))
+            events.extend(event_from_row(row) for row in rows)
+        return sorted(events, key=event_order)
 
     def trace_events(self, dataset_id, trace_ids, services, window):
         if not trace_ids:

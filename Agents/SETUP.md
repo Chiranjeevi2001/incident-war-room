@@ -1,11 +1,26 @@
 # Investigator configuration
 
-Copy `.env.example` to a private environment file and fill in values locally. Never commit credentials or paste them into chat. The OCI SDK profile and private key remain outside this repository. Confirm the managed agent endpoint is usable from your compartment and region, the identity can call OCI ApplyGuardrails and the query embedding model, and the Oracle read-only account can access the READY views. Provision a separate checkpoint schema with table-creation privileges and confirm Oracle database version and wallet configuration. Provide the READY dataset ID and teammate implementations of `ProcessingPort` for reranking and trace/timeline expansion.
+Keep credentials in a private environment file and never commit or paste them into chat. The OCI SDK profile and private key stay outside the repository. `.env.example` lists the supported variable names; it contains no credentials.
 
-Configure five OCI Generative AI Agents endpoints using the role-specific endpoint ID variables in `.env.example`. All five currently use `PAYLOOM_AGENT_REGION`. Each endpoint must support stateless `chat` calls with role instructions and structured JSON responses. Models are selected in the OCI agent configuration. Confirm model availability and endpoint access with the OCI administrator. The guardrails operation is separate from the agent endpoints and requires OCI identity and compartment access.
+`configured_investigator` reads **process environment variables**. It does not automatically load a `.env` file. If an application chooses to use one, it can call `load_dotenv(path, override=False, interpolate=False)` before constructing the runtime, so existing environment variables take precedence and password text is not interpolated.
 
-The read-only identity needs access to the four `PLP1_R_*` views and read access to `PLP1_DATASETS` for READY status and coverage configuration. `AsyncOracleSaver.setup()` creates and migrates checkpoint tables in the checkpoint schema. Keep its context open while the application handles requests.
+Configure one endpoint ID for each of the five roles and `PAYLOOM_AGENT_REGION`. IDs can refer to the same endpoint or distinct endpoints. Model selection is configured in OCI. For a session-enabled endpoint the adapter creates a fresh session per reasoning call and attempts to delete it afterward; the identity needs the corresponding session permissions. LangGraph checkpoints retain the investigation state.
 
-The application must construct an `AccessPolicy` from its trusted authenticated identity and maintain the mapping of incident IDs to returned thread IDs. Bind each investigation to the authenticated `owner_id`; the supplied implementation restricts resume to that same principal. The application is responsible for exposing and persisting responses and for coordinating separate runbook owner review. Configure `ProcessingPort` with the teammate-provided rank and timeline functions before integration testing.
+Configure the Guardrails and embedding compartment IDs and regions independently. The same OCI identity must be authorized for `ApplyGuardrails`, query embeddings and reranking. The READY evidence account needs `SELECT` on `PLP1_DATASETS` and the four `PLP1_R_*` views.
 
-No live OCI tests have been performed. After configuration is supplied, check that the OCI Agent endpoint emits the expected JSON and that ApplyGuardrails and query embeddings are available in the selected regions. Check the application runtime's SQL and Oracle saver permissions against the target database version.
+Database connection variables use separate prefixes:
+
+| Connection | User, password and DSN | Optional wallet directory and password |
+| --- | --- | --- |
+| Evidence | `PAYLOOM_DB_USER`, `PAYLOOM_DB_PASSWORD`, `PAYLOOM_DB_DSN` | `PAYLOOM_DB_WALLET_DIR`, `PAYLOOM_DB_WALLET_PASSWORD` |
+| Checkpoints | `PAYLOOM_CHECKPOINT_DB_USER`, `PAYLOOM_CHECKPOINT_DB_PASSWORD`, `PAYLOOM_CHECKPOINT_DB_DSN` | `PAYLOOM_CHECKPOINT_WALLET_DIR`, `PAYLOOM_CHECKPOINT_WALLET_PASSWORD` |
+
+The checkpoint adapter also accepts the older `PAYLOOM_CHECKPOINT_DB_WALLET_DIR` and `PAYLOOM_CHECKPOINT_DB_WALLET_PASSWORD` spellings. Conflicting values are rejected. When a wallet directory is configured, its password is required. A wallet-free TLS connection can omit both wallet variables if the database and network allow it. The checkpoint schema must permit `AsyncOracleSaver.setup()` to create and migrate its tables; keep the runtime context open while serving requests.
+
+`PAYLOOM_DATASET_ID` is a deployment setting for the application/test driver; the graph receives the dataset ID in `IncidentState`, and the trusted `AccessPolicy` must authorize it. The retrieval team's [live-check driver](../RAG/retrieval/__main__.py) contains a pilot dataset ID, but it must be confirmed as READY in the actual database rather than assumed to exist in a different tenancy or schema.
+
+Set `PAYLOOM_DB_SCHEMA` when the evidence tables and views belong to a different Oracle schema than the database login. Leave it blank to use the login's default schema. The login still needs SELECT privileges on that schema's evidence objects.
+
+The application must construct the policy from authenticated identity and maintain the mapping of incident IDs to returned thread IDs. The current service restricts resume to the same principal that owns the investigation. The default `SharedProcessing` adapter integrates the repository's scoped search, ranking and timeline components; another implementation may be injected through `ProcessingPort`. API persistence, idempotency, report publication and separate runbook owner review remain application responsibilities.
+
+See the [agent README](README.md) for offline, volume and opt-in partial live tests. Successful partial tests do not establish that the managed agent endpoint, Oracle evidence database or Oracle checkpoint database works. Validate those separately in the target environment.

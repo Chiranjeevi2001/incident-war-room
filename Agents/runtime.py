@@ -1,5 +1,6 @@
 """Create OCI-backed investigator dependencies from local configuration."""
 import os
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,7 +12,10 @@ from langgraph_oracledb.checkpoint.oracle import AsyncOracleSaver
 from .guardrails import OciGuardrails
 from .oci_agents import OciAgents
 from .oracle_evidence import OracleEvidence
+from .processing import SharedProcessing
 from .service import Investigator
+
+logger = logging.getLogger(__name__)
 
 
 def required(name):
@@ -34,15 +38,31 @@ def sdk_config():
 def pool_options(prefix):
     options = {"user": required(prefix + "_USER"), "password": required(prefix + "_PASSWORD"),
                "dsn": required(prefix + "_DSN"), "min": 1, "max": 4, "increment": 1}
-    wallet = os.environ.get(prefix + "_WALLET_DIR")
+    # The documented checkpoint variables omit the DB segment. Accept the
+    # previously used spelling too, but reject conflicting configuration.
+    wallet_prefix = "PAYLOOM_CHECKPOINT" if prefix == "PAYLOOM_CHECKPOINT_DB" else prefix
+
+    def wallet_setting(suffix):
+        name = wallet_prefix + suffix
+        alias = prefix + suffix
+        primary = os.environ.get(name) or None
+        legacy = os.environ.get(alias) or None
+        if primary and legacy and primary != legacy:
+            raise ValueError(f"Conflicting wallet configuration: {name} and {alias}")
+        return primary or legacy
+
+    wallet = wallet_setting("_WALLET_DIR")
     if wallet:
-        options.update(config_dir=wallet, wallet_location=wallet,
-                       wallet_password=required(prefix + "_WALLET_PASSWORD"))
+        password = wallet_setting("_WALLET_PASSWORD")
+        if not password:
+            raise ValueError(f"Missing configuration: {wallet_prefix}_WALLET_PASSWORD")
+        wallet = str(Path(wallet).expanduser())
+        options.update(config_dir=wallet, wallet_location=wallet, wallet_password=password)
     return options
 
 
 @asynccontextmanager
-async def configured_investigator(*, processing, policy):
+async def configured_investigator(*, policy, processing=None):
     """Build an investigator for a trusted principal; caller keeps context open."""
     config, signer = sdk_config()
     signer_options = {"signer": signer} if signer else {}
@@ -52,25 +72,43 @@ async def configured_investigator(*, processing, policy):
     agent_config = dict(config, region=agent_region)
     guard_config = dict(config, region=guard_region)
     embed_config = dict(config, region=embed_region)
-    agent_client = oci.generative_ai_agent_runtime.GenerativeAiAgentRuntimeClient(agent_config, **signer_options)
-    guard_client = oci.generative_ai_inference.GenerativeAiInferenceClient(guard_config, **signer_options)
-    embed_client = oci.generative_ai_inference.GenerativeAiInferenceClient(embed_config, **signer_options)
-    agent = OciAgents(agent_client, {
-        role: required(f"PAYLOOM_{role.upper()}_AGENT_ENDPOINT_ID")
-        for role in ("commander", "analyst", "skeptic", "runbook", "scribe")
-    })
-    guardrails = OciGuardrails(guard_client, required("PAYLOOM_GUARDRAILS_COMPARTMENT_OCID"))
-    pool = oracledb.create_pool(**pool_options("PAYLOOM_DB"))
-    checkpoint_pool = oracledb.create_pool_async(**pool_options("PAYLOOM_CHECKPOINT_DB"))
-    from . import models
-    names = [name for name, cls in vars(models).items() if isinstance(cls, type) and getattr(cls, "__module__", None) == models.__name__]
-    serializer = JsonPlusSerializer(allowed_msgpack_modules=[("Agents.models", name) for name in names])
-    saver = AsyncOracleSaver(checkpoint_pool, serde=serializer)
+    clients = []
+    pool = None
+    checkpoint_pool = None
     try:
+        agent_client = oci.generative_ai_agent_runtime.GenerativeAiAgentRuntimeClient(agent_config, **signer_options)
+        clients.append(agent_client)
+        guard_client = oci.generative_ai_inference.GenerativeAiInferenceClient(guard_config, **signer_options)
+        clients.append(guard_client)
+        embed_client = oci.generative_ai_inference.GenerativeAiInferenceClient(embed_config, **signer_options)
+        clients.append(embed_client)
+        agent = OciAgents(agent_client, {
+            role: required(f"PAYLOOM_{role.upper()}_AGENT_ENDPOINT_ID")
+            for role in ("commander", "analyst", "skeptic", "runbook", "scribe")
+        })
+        guardrails = OciGuardrails(guard_client, required("PAYLOOM_GUARDRAILS_COMPARTMENT_OCID"))
+        pool = oracledb.create_pool(**pool_options("PAYLOOM_DB"))
+        from . import models
+        names = [name for name, cls in vars(models).items() if isinstance(cls, type) and getattr(cls, "__module__", None) == models.__name__]
+        serializer = JsonPlusSerializer(allowed_msgpack_modules=[("Agents.models", name) for name in names])
+        checkpoint_pool = oracledb.create_pool_async(**pool_options("PAYLOOM_CHECKPOINT_DB"))
+        saver = AsyncOracleSaver(checkpoint_pool, serde=serializer)
         await saver.setup()
-        evidence = OracleEvidence(pool, embed_client, required("PAYLOOM_EMBEDDING_COMPARTMENT_OCID"))
+        evidence = OracleEvidence(pool, embed_client, required("PAYLOOM_EMBEDDING_COMPARTMENT_OCID"),
+                                  region=embed_region, schema=os.environ.get("PAYLOOM_DB_SCHEMA") or None)
         yield Investigator(agent=agent, guardrails=guardrails, evidence=evidence,
-                           processing=processing, policy=policy, checkpointer=saver)
+                           processing=processing or SharedProcessing(evidence), policy=policy, checkpointer=saver)
     finally:
-        await checkpoint_pool.close()
-        pool.close()
+        try:
+            if checkpoint_pool is not None:
+                await checkpoint_pool.close()
+        finally:
+            try:
+                if pool is not None:
+                    pool.close()
+            finally:
+                for client in reversed(clients):
+                    try:
+                        client.base_client.session.close()
+                    except Exception as exc:
+                        logger.warning("OCI client cleanup failed error_type=%s", type(exc).__name__)

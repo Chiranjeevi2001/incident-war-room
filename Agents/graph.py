@@ -1,23 +1,129 @@
 """LangGraph investigation workflow. Dependencies are injected by the backend."""
 import json
-from datetime import timedelta
+import inspect
+import logging
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from .models import AnalystResult, CommanderResult, IncidentState, Report, RunbookResult, SkepticResult, Window
-from .policy import validate_citations, validate_plan, validate_request
+from .models import (AnalystResult, CommanderResult, Event, EvidenceBatch, IncidentState, RankingBatch,
+                     Report, RunbookResult, SkepticResult, TimelineBatch, Window)
+from .policy import expand_followup_window, validate_citations, validate_plan, validate_request
+from .guardrails import evidence_batches
 
 CATALOG = Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/runbooks.json"
 SERVICE_MAP = Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/service_map.json"
+logger = logging.getLogger(__name__)
+
+
+def model_evidence(events, required_ids=(), budget=14000):
+    """Select bounded model context; the full evidence remains in graph state."""
+    required = set(required_ids)
+    known = {event.event_id for event in events}
+    if not required <= known:
+        raise ValueError("Required evidence is missing from the timeline")
+
+    def model_time(value):
+        # Human-readable, offset-aware time avoids OCI's phone-number false
+        # positive on ISO timestamps. Exact source timestamps stay in state.
+        offset = value.strftime("%z")
+        offset = f"{offset[:3]}h{offset[3:]}m" if offset else "+00h00m"
+        fraction = f".{value.microsecond:06d}" if value.microsecond else ""
+        return value.strftime("%Y %b %d %Hh%Mm%S") + fraction + "s UTC" + offset
+
+    def compact(event):
+        original = datetime.fromisoformat(event.original_timestamp.replace("Z", "+00:00")) if event.original_timestamp else None
+        return {"event_id": event.event_id, "timestamp": model_time(event.timestamp),
+                "original_timestamp": model_time(original) if original else None,
+                "service": event.service, "level": event.level, "trace_id": event.trace_id,
+                "message": event.message, "fields": event.fields}
+
+    def priority(event):
+        change = event.service == "deploy-svc" or ("previous" in event.fields and "current" in event.fields)
+        return (event.event_id not in required, not change, event.level not in {"ERROR", "WARN"}, event.timestamp, event.event_id)
+
+    selected, length, per_signal = [], 2, Counter()
+    for event in sorted(events, key=priority):
+        kind = event.fields.get("event")
+        signal = (event.service, event.level, kind) if isinstance(kind, str) and kind else None
+        is_change = event.service == "deploy-svc" or ("previous" in event.fields and "current" in event.fields)
+        # Keep several individual examples per signal; don't let a flood of
+        # near-identical request errors crowd out independent evidence types.
+        if signal and not is_change and event.event_id not in required and per_signal[signal] >= 4:
+            continue
+        item = compact(event)
+        size = len(json.dumps(item, default=str)) + 2
+        if length + size > budget:
+            if event.event_id in required:
+                raise ValueError("Required evidence exceeds the model context budget")
+            continue
+        selected.append((event, item))
+        if signal:
+            per_signal[signal] += 1
+        length += size
+    selected.sort(key=lambda pair: (pair[0].timestamp, pair[0].event_id))
+    return [item for _, item in selected], len(events) - len(selected)
+
+
+def instrument_node(name, fn):
+    """Log lifecycle and duration without logging prompts or evidence."""
+    if inspect.iscoroutinefunction(fn):
+        @wraps(fn)
+        async def async_node(state):
+            started = monotonic()
+            logger.info("investigation node=%s status=started", name)
+            try:
+                result = await fn(state)
+            except Exception as exc:
+                # LangGraph interrupts are control flow, not failures.
+                from langgraph.errors import GraphInterrupt
+                if isinstance(exc, GraphInterrupt):
+                    logger.info("investigation node=%s status=paused", name)
+                else:
+                    logger.error("investigation node=%s status=failed error_type=%s", name, type(exc).__name__)
+                raise
+            logger.info("investigation node=%s status=completed elapsed_ms=%d", name, (monotonic() - started) * 1000)
+            return result
+        return async_node
+
+    @wraps(fn)
+    def sync_node(state):
+        started = monotonic()
+        logger.info("investigation node=%s status=started", name)
+        try:
+            result = fn(state)
+        except Exception as exc:
+            from langgraph.errors import GraphInterrupt
+            if isinstance(exc, GraphInterrupt):
+                logger.info("investigation node=%s status=paused", name)
+            else:
+                logger.error("investigation node=%s status=failed error_type=%s", name, type(exc).__name__)
+            raise
+        logger.info("investigation node=%s status=completed elapsed_ms=%d", name, (monotonic() - started) * 1000)
+        return result
+    return sync_node
 
 
 def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer):
     """Compile a graph bound to one trusted principal and authorized scope."""
     catalog = json.loads(CATALOG.read_text())
     service_map = json.loads(SERVICE_MAP.read_text())
+    known_services = set(service_map.get("services", {}))
+    if not known_services:
+        raise ValueError("Service map contains no services")
+    # Do not suggest services outside the caller's access scope to the model.
+    # Enforcement remains in validate_plan even if the model ignores its input.
+    permitted_map = dict(service_map)
+    permitted_map["services"] = {
+        name: {**details, "calls": [target for target in details.get("calls", []) if target in policy.services]}
+        for name, details in service_map["services"].items() if name in policy.services
+    }
 
     async def guard(state):
         validate_request(state, policy)
@@ -26,27 +132,33 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
 
     async def commander(state):
         validate_request(state, policy)
-        if state.incident_time is None and not state.clarification_response:
-            return {"status": "clarification_needed", "clarification_question": "When did the incident start? Please include the date and timezone."}
         result = await agent.invoke("commander", {
             "question": state.question, "incident_time": state.incident_time,
             "timezone": state.timezone, "service_hint": state.service_hint,
             "clarification": state.clarification_response, "round": state.investigation_round,
             "prior_plan": state.retrieval_plan.model_dump(mode="json") if state.retrieval_plan else None,
             "skeptic": state.skeptic_review.model_dump(mode="json") if state.skeptic_review else None,
-            "service_map": service_map, "allowed_services": sorted(policy.services),
+            "service_map": permitted_map, "allowed_services": sorted(policy.services),
             "authorized_window": policy.permitted_window.model_dump(mode="json"),
             "initial_window_minutes_each_side": 15, "max_window_minutes": 360,
         }, CommanderResult)
         if result.clarification_question:
             return {"status": "clarification_needed", "clarification_question": result.clarification_question}
+        resolved_time = state.incident_time or result.resolved_incident_time
+        if resolved_time is None:
+            return {"status": "clarification_needed", "clarification_question": "When did the incident start? Please include the date, time and timezone."}
         if not result.plan:
             raise ValueError("Commander returned neither a plan nor a clarification")
-        if state.investigation_round == 0 and state.incident_time is not None:
-            result.plan.window = Window(start=state.incident_time - timedelta(minutes=15),
-                                        end=state.incident_time + timedelta(minutes=15))
+        if not set(result.plan.services) <= known_services:
+            raise PermissionError("Plan includes an unknown service")
+        if state.investigation_round == 0:
+            result.plan.window = Window(start=resolved_time - timedelta(minutes=15),
+                                        end=resolved_time + timedelta(minutes=15))
         validate_plan(result.plan, policy)
-        return {"retrieval_plan": result.plan, "status": "investigating"}
+        if state.investigation_round and state.retrieval_plan:
+            result.plan.window = expand_followup_window(state.retrieval_plan.window, result.plan.window, policy, state.investigation_round)
+            validate_plan(result.plan, policy)
+        return {"incident_time": resolved_time, "retrieval_plan": result.plan, "status": "investigating"}
 
     async def clarify(state):
         answer = interrupt({"type": "clarification", "question": state.clarification_question})
@@ -58,35 +170,87 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
     async def retrieve(state):
         validate_request(state, policy)
         validate_plan(state.retrieval_plan, policy)
-        chunks, coverage = await evidence.search(state.dataset_id, state.retrieval_plan, policy)
-        return {"candidates": chunks, "ranked_chunks": [], "timeline": [], "hypotheses": [], "coverage": coverage}
+        batch = EvidenceBatch.model_validate(await evidence.search(state.dataset_id, state.retrieval_plan, policy))
+        plan = state.retrieval_plan
+        if (len({chunk.chunk_id for chunk in batch.chunks}) != len(batch.chunks)
+                or any(chunk.dataset_id != state.dataset_id or chunk.service not in plan.services
+                       or chunk.window.start >= plan.window.end or chunk.window.end <= plan.window.start
+                       for chunk in batch.chunks)):
+            raise PermissionError("Retrieved chunks are duplicated or outside the authorized search scope")
+        warnings = list(state.retrieval_warnings) + batch.warnings
+        if batch.truncated:
+            warnings.append("Candidate search reached its per-service limit; additional records may be omitted.")
+        # Search results replace the current candidates. Preserve only source
+        # IDs from the previous round; their contents must be reauthorized.
+        prior = [event.event_id for event in state.timeline] if state.investigation_round else []
+        return {"candidates": batch.chunks, "ranked_chunks": [], "ranked_groups": [], "prior_event_ids": prior,
+                "timeline": [], "hypotheses": [], "coverage": batch.coverage,
+                "retrieval_warnings": list(dict.fromkeys(warnings))}
 
     async def rank(state):
-        chunks = await processing.rank(state.question, state.candidates)
+        batch = RankingBatch.model_validate(await processing.rank(state.question, state.candidates, state.retrieval_plan, policy))
+        chunks = batch.chunks
         allowed = {chunk.chunk_id: chunk for chunk in state.candidates}
-        if any(chunk.chunk_id not in allowed or chunk.dataset_id != state.dataset_id for chunk in chunks):
+        if (len({chunk.chunk_id for chunk in chunks}) != len(chunks)
+                or any(chunk.chunk_id not in allowed or chunk.dataset_id != state.dataset_id for chunk in chunks)):
             raise ValueError("Ranking returned unknown chunks")
-        return {"ranked_chunks": [allowed[chunk.chunk_id] for chunk in chunks]}
+        warnings = list(state.retrieval_warnings)
+        if batch.truncated:
+            warnings.append("Reranking used a capped group shortlist; additional groups may be omitted.")
+        if batch.selection_truncated:
+            warnings.append("The timeline uses a capped selection of evidence groups and their authorized trace siblings.")
+        return {"ranked_chunks": [allowed[chunk.chunk_id].model_copy(update={"rerank_score": chunk.rerank_score}) for chunk in chunks],
+                "ranked_groups": batch.groups,
+                "retrieval_warnings": list(dict.fromkeys(warnings))}
 
     async def timeline(state):
-        events = await processing.timeline(state.dataset_id, state.ranked_chunks, state.retrieval_plan, policy)
-        ids = [event.event_id for event in events]
-        verified = await evidence.resolve(state.dataset_id, ids, state.retrieval_plan, policy)
-        if set(ids) != {event.event_id for event in verified}:
-            raise PermissionError("Timeline includes unresolved or unauthorized evidence")
-        return {"timeline": sorted(verified, key=lambda event: (event.timestamp, event.event_id))}
+        batch = TimelineBatch.model_validate(await processing.timeline(state.dataset_id, state.ranked_chunks, state.ranked_groups, state.retrieval_plan, policy))
+        events = batch.events
+        ids = list(dict.fromkeys([*state.prior_event_ids, *(event.event_id for event in events)]))
+        resolved = await evidence.resolve(state.dataset_id, ids, state.retrieval_plan, policy)
+        verified = [Event.model_validate(event.model_dump()) for event in resolved]
+        plan = state.retrieval_plan
+        if (set(ids) != {event.event_id for event in verified} or len(verified) != len(ids)
+                or any(event.dataset_id != state.dataset_id or event.service not in policy.services
+                       or not (plan.window.start <= event.timestamp < plan.window.end) for event in verified)):
+            raise PermissionError("Timeline or prior evidence is unresolved or outside the current authorized scope")
+        warnings = list(state.retrieval_warnings)
+        if batch.selection_truncated:
+            warnings.append("The timeline uses a capped selection of evidence groups and their authorized trace siblings.")
+        return {"timeline": sorted(verified, key=lambda event: (event.timestamp, event.event_id)),
+                "retrieval_warnings": list(dict.fromkeys(warnings))}
 
     async def analyst(state):
         validate_request(state, policy)
-        await guardrails.check(json.dumps([e.model_dump(mode="json") for e in state.timeline]))
-        result = await agent.invoke("analyst", {"question": state.question, "timeline": [e.model_dump(mode="json") for e in state.timeline], "coverage": state.coverage}, AnalystResult)
-        validate_citations(result.hypotheses, state.timeline)
+        for batch in evidence_batches(state.timeline):
+            await guardrails.check(batch)
+        timeline, omitted = model_evidence(state.timeline)
+        warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
+        changes = [event for event in timeline if event["service"] == "deploy-svc" or
+                   ("previous" in event["fields"] and "current" in event["fields"])]
+        result = await agent.invoke("analyst", {"question": state.question, "preceding_changes": changes,
+                                    "timeline": timeline, "coverage": state.coverage, "retrieval_warnings": warnings}, AnalystResult)
+        visible_ids = {event["event_id"] for event in timeline}
+        validate_citations(result.hypotheses, [event for event in state.timeline if event.event_id in visible_ids])
         return {"hypotheses": result.hypotheses}
 
     async def skeptic(state):
-        result = await agent.invoke("skeptic", {"question": state.question, "hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "timeline": [e.model_dump(mode="json") for e in state.timeline], "coverage": state.coverage}, SkepticResult)
+        required = {eid for hypothesis in state.hypotheses for eid in hypothesis.supporting_event_ids}
+        timeline, omitted = model_evidence(state.timeline, required)
+        warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
+        result = await agent.invoke("skeptic", {"question": state.question, "hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "timeline": timeline, "coverage": state.coverage, "retrieval_warnings": warnings}, SkepticResult)
         if result.verdict == "supported" and (not state.hypotheses or state.coverage != "complete"):
             result = SkepticResult(verdict="insufficient_evidence", reason="Evidence or dataset coverage is insufficient for a supported conclusion.")
+        elif result.verdict == "supported":
+            index = result.supported_hypothesis_index
+            if index is None and len(state.hypotheses) == 1:
+                result = result.model_copy(update={"supported_hypothesis_index": 0})
+            elif index is None or index >= len(state.hypotheses):
+                result = SkepticResult(verdict="insufficient_evidence", reason="The supported hypothesis was not identified unambiguously.")
+        elif result.verdict == "investigate_further" and not any(gap.strip() for gap in result.missing_evidence):
+            reason = result.reason.strip()
+            result = SkepticResult(verdict="insufficient_evidence", reason=(reason + " " if reason else "")
+                                   + "No concrete evidence gap was supplied for a further search.")
         return {"skeptic_review": result}
 
     def after_skeptic(state):
@@ -100,31 +264,58 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         return {"investigation_round": state.investigation_round + 1}
 
     async def runbook(state):
-        result = await agent.invoke("runbook", {"hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "catalog": catalog, "review": state.review}, RunbookResult)
+        index = state.skeptic_review.supported_hypothesis_index
+        if index is None or not 0 <= index < len(state.hypotheses):
+            raise ValueError("Runbook selection requires an identified supported hypothesis")
+        hypothesis = state.hypotheses[index]
+        cited_ids = set(hypothesis.supporting_event_ids)
+        services = set()
+        from RAG.retrieval.pipeline import CHANGE_EVENTS
+        for event in state.timeline:
+            if event.event_id not in cited_ids:
+                continue
+            services.add(event.service)
+            target = event.fields.get("target")
+            if (event.service == "deploy-svc" and event.fields.get("event") in CHANGE_EVENTS
+                    and isinstance(target, str) and target in known_services and target in policy.services):
+                services.add(target)
+        result = await agent.invoke("runbook", {"hypotheses": [hypothesis.model_dump(mode="json")],
+                                    "supporting_services": sorted(services), "catalog": catalog, "review": state.review}, RunbookResult)
         chosen = next((item for item in catalog if item["id"] == result.runbook_id), None)
-        if chosen and "*" not in chosen["applies_to"] and not set(chosen["applies_to"]) & set(state.retrieval_plan.services):
+        if result.runbook_id is not None and chosen is None:
+            raise ValueError("Runbook recommendation references an unknown catalog entry")
+        if chosen and "*" not in chosen["applies_to"] and not set(chosen["applies_to"]) & services:
             chosen = None
-        return {"runbook": chosen, "proposal_id": str(uuid4()) if chosen else None}
+        return {"runbook": chosen, "runbook_basis_services": sorted(services),
+                "proposal_id": str(uuid4()) if chosen else None}
 
     async def review(state):
         validate_request(state, policy)
         if not policy.can_review:
             raise PermissionError("Reviewer is not authorized")
-        answer = interrupt({"type": "remediation_review", "proposal_id": state.proposal_id, "runbook": state.runbook})
+        answer = interrupt({"type": "remediation_review", "proposal_id": state.proposal_id, "runbook": state.runbook,
+                            "supporting_services": state.runbook_basis_services})
         if not isinstance(answer, dict) or answer.get("proposal_id") != state.proposal_id or answer.get("decision") not in {"approved", "rejected", "changes_requested"}:
             raise ValueError("Invalid review or stale proposal")
-        comment = answer.get("comment", "")
+        comment = answer.get("comment") or ""
         if comment:
             await guardrails.check(comment)
         if answer["decision"] == "changes_requested" and not comment.strip():
             raise ValueError("A reason is required for requested changes")
-        return {"review": {"decision": answer["decision"], "comment": comment, "reviewer_id": policy.principal_id, "proposal_id": state.proposal_id}, "review_revision_count": state.review_revision_count + (answer["decision"] == "changes_requested")}
+        revisions = state.review_revision_count + (answer["decision"] == "changes_requested")
+        return {"review": {"decision": answer["decision"], "comment": comment, "reviewer_id": policy.principal_id,
+                           "proposal_id": state.proposal_id, "proposal_snapshot": dict(state.runbook),
+                           "supporting_services": state.runbook_basis_services,
+                           "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                           "revision_limit_reached": answer["decision"] == "changes_requested" and revisions >= 2},
+                "review_revision_count": revisions}
 
     async def gap(state):
         validate_request(state, policy)
         if not policy.can_review:
             raise PermissionError("Reviewer is not authorized")
-        answer = interrupt({"type": "runbook_gap", "message": "No applicable runbook. Supply a solution or skip."})
+        answer = interrupt({"type": "runbook_gap", "message": "No applicable runbook. Supply a solution or skip.",
+                            "supporting_services": state.runbook_basis_services})
         if not isinstance(answer, dict) or answer.get("action") not in {"provide", "skip"}:
             raise ValueError("Invalid solution response")
         solution = answer.get("text", "").strip() if answer["action"] == "provide" else ""
@@ -141,8 +332,11 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         return {"runbook_draft": {"id": str(uuid4()), "incident_id": state.incident_id, "author_id": policy.principal_id, "status": "pending_owner_review", "solution": state.human_solution} if answer else None}
 
     async def scribe(state):
-        report = await agent.invoke("scribe", {"question": state.question, "timeline": [e.model_dump(mode="json") for e in state.timeline], "hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "skeptic": state.skeptic_review.model_dump(mode="json") if state.skeptic_review else None, "runbook": state.runbook, "review": state.review, "human_solution": state.human_solution}, Report)
-        if not set(report.cited_event_ids) <= {e.event_id for e in state.timeline}:
+        required = {eid for hypothesis in state.hypotheses for eid in hypothesis.supporting_event_ids}
+        timeline, omitted = model_evidence(state.timeline, required)
+        warnings = [*state.retrieval_warnings, *([f"Model context omits {omitted} timeline events due to size."] if omitted else [])]
+        report = await agent.invoke("scribe", {"question": state.question, "timeline": timeline, "hypotheses": [h.model_dump(mode="json") for h in state.hypotheses], "skeptic": state.skeptic_review.model_dump(mode="json") if state.skeptic_review else None, "runbook": state.runbook, "runbook_basis_services": state.runbook_basis_services, "review": state.review, "human_solution": state.human_solution, "coverage": state.coverage, "retrieval_warnings": warnings}, Report)
+        if not set(report.cited_event_ids) <= {e["event_id"] for e in timeline}:
             raise ValueError("Report cites unknown evidence")
         await guardrails.check(report.text)
         return {"report": report, "report_id": str(uuid4()), "status": "awaiting_report_review"}
@@ -152,13 +346,45 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         if not policy.can_review:
             raise PermissionError("Reviewer is not authorized")
         answer = interrupt({"type": "report_review", "report_id": state.report_id, "report": state.report.model_dump()})
-        if not isinstance(answer, dict) or answer.get("report_id") != state.report_id or answer.get("decision") not in {"approve", "reject"}:
+        if not isinstance(answer, dict) or answer.get("report_id") != state.report_id or answer.get("decision") not in {"approve", "reject", "edit_and_approve"}:
             raise ValueError("Invalid report review or stale report")
-        return {"report_review": {"decision": answer["decision"], "reviewer_id": policy.principal_id}, "status": "completed"}
+        comment = answer.get("comment") or ""
+        if comment:
+            await guardrails.check(comment)
+        if answer["decision"] == "edit_and_approve":
+            edited_text = answer.get("edited_text")
+            ids = answer.get("cited_event_ids", state.report.cited_event_ids)
+            if (not isinstance(edited_text, str) or not edited_text.strip() or not isinstance(ids, list)
+                    or any(not isinstance(i, str) for i in ids)
+                    or not set(ids) <= {event.event_id for event in state.timeline}):
+                raise ValueError("Invalid edited report or citations")
+            await guardrails.check(edited_text)
+            verified = await evidence.resolve(state.dataset_id, ids, state.retrieval_plan, policy)
+            if set(ids) != {event.event_id for event in verified}:
+                raise ValueError("Edited report cites unresolved evidence")
+            # Source IDs are checked, but an ID alone cannot prove that an
+            # edited claim is supported. Show that limitation before approval.
+            confirmation = interrupt({"type": "confirm_report_edit", "report_id": state.report_id,
+                "edited_text": edited_text, "cited_event_ids": ids,
+                "warning": "Edited claims have not been independently checked for evidential support."})
+            if not isinstance(confirmation, dict) or confirmation.get("report_id") != state.report_id or confirmation.get("decision") not in {"confirm", "cancel"}:
+                raise ValueError("Invalid report confirmation or stale report")
+            if confirmation["decision"] == "cancel":
+                return {"status": "awaiting_report_review"}
+            new_id = str(uuid4())
+            return {"report": Report(text=edited_text, cited_event_ids=ids), "report_id": new_id,
+                    "report_review": {"decision": "edit_and_approve", "reviewer_id": policy.principal_id,
+                        "reviewed_report_id": state.report_id, "report_id": new_id,
+                        "comment": comment, "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                        "support_verification": "not_independently_verified"},
+                    "status": "completed"}
+        return {"report_review": {"decision": answer["decision"], "reviewer_id": policy.principal_id,
+                                  "report_id": state.report_id, "comment": comment,
+                                  "reviewed_at": datetime.now(timezone.utc).isoformat()}, "status": "completed"}
 
     g = StateGraph(IncidentState)
     for name, fn in [("guard", guard), ("commander", commander), ("clarify", clarify), ("retrieve", retrieve), ("rank", rank), ("timeline", timeline), ("analyst", analyst), ("skeptic", skeptic), ("retry", retry), ("runbook", runbook), ("review", review), ("gap", gap), ("draft", draft), ("scribe", scribe), ("report_review", report_review)]:
-        g.add_node(name, fn)
+        g.add_node(name, instrument_node(name, fn))
     g.add_edge(START, "guard")
     g.add_edge("guard", "commander")
     g.add_conditional_edges("commander", lambda s: "clarify" if s.status == "clarification_needed" else "retrieve")
@@ -171,5 +397,5 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
     g.add_conditional_edges("gap", lambda s: "draft" if s.human_solution else "scribe")
     g.add_edge("draft", "scribe")
     g.add_edge("scribe", "report_review")
-    g.add_edge("report_review", END)
+    g.add_conditional_edges("report_review", lambda s: "report_review" if s.status == "awaiting_report_review" else END)
     return g.compile(checkpointer=checkpointer)

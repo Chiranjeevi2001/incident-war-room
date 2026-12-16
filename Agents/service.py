@@ -27,11 +27,15 @@ async def oracle_checkpointer(connection_string):
 class Investigator:
     def __init__(self, *, agent, guardrails, evidence, processing, policy, checkpointer):
         self.policy = policy
+        self.guardrails = guardrails
         self.graph = build_graph(agent=agent, guardrails=guardrails, evidence=evidence,
                                  processing=processing, policy=policy, checkpointer=checkpointer)
 
     async def start(self, request: IncidentState):
         validate_request(request, self.policy)
+        # LangGraph checkpoints input before its first node. Check text before
+        # invoking the graph so rejected content is never checkpointed there.
+        await self.guardrails.check(request.question)
         # Only request fields cross the API trust boundary.
         request = IncidentState(
             incident_id=request.incident_id, owner_id=self.policy.principal_id,
@@ -53,4 +57,66 @@ class Investigator:
         validate_request(state, self.policy)
         if not snapshot.interrupts:
             raise ValueError("Investigation is not awaiting a response")
+        prompt = snapshot.interrupts[0].value
+        kind = prompt.get("type") if isinstance(prompt, dict) else None
+        allowed_keys = {
+            "remediation_review": {"proposal_id", "decision", "comment"},
+            "runbook_gap": {"action", "text"},
+            "report_review": {"report_id", "decision", "edited_text", "cited_event_ids", "comment"},
+            "confirm_report_edit": {"report_id", "decision"},
+        }
+        if kind == "clarification":
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError("Clarification must be nonempty text")
+        elif kind == "create_runbook_draft":
+            if type(answer) is not bool:
+                raise ValueError("Draft confirmation must be true or false")
+        elif kind in allowed_keys:
+            if not self.policy.can_review:
+                raise PermissionError("Reviewer is not authorized")
+            if not isinstance(answer, dict) or not set(answer) <= allowed_keys[kind]:
+                raise ValueError("Invalid review response")
+            if kind == "remediation_review" and (
+                    answer.get("proposal_id") != prompt.get("proposal_id") or
+                    answer.get("decision") not in {"approved", "rejected", "changes_requested"}):
+                raise ValueError("Invalid review or stale proposal")
+            if kind == "report_review" and (
+                    answer.get("report_id") != prompt.get("report_id") or
+                    answer.get("decision") not in {"approve", "reject", "edit_and_approve"}):
+                raise ValueError("Invalid report review or stale report")
+            if kind == "confirm_report_edit" and (
+                    answer.get("report_id") != prompt.get("report_id") or
+                    answer.get("decision") not in {"confirm", "cancel"}):
+                raise ValueError("Invalid report confirmation or stale report")
+            if kind == "runbook_gap" and answer.get("action") not in {"provide", "skip"}:
+                raise ValueError("Invalid solution response")
+            for key in ("comment", "text", "edited_text"):
+                if key in answer and answer[key] is not None and not isinstance(answer[key], str):
+                    raise ValueError("Review text must be a string")
+            if kind == "remediation_review" and answer["decision"] == "changes_requested" and not (answer.get("comment") or "").strip():
+                raise ValueError("A reason is required for requested changes")
+            if kind == "runbook_gap" and answer["action"] == "provide" and not (answer.get("text") or "").strip():
+                raise ValueError("Solution is required")
+            if kind == "report_review":
+                edited = answer.get("edited_text")
+                if answer["decision"] == "edit_and_approve":
+                    if not isinstance(edited, str) or not edited.strip():
+                        raise ValueError("Edited report text is required")
+                    ids = answer.get("cited_event_ids", state.report.cited_event_ids)
+                    if (not isinstance(ids, list) or any(not isinstance(i, str) for i in ids)
+                            or not set(ids) <= {event.event_id for event in state.timeline}):
+                        raise ValueError("Edited report cites unknown evidence")
+                elif edited is not None or answer.get("cited_event_ids") is not None:
+                    raise ValueError("Edited content is only allowed when editing a report")
+        else:
+            raise ValueError("Unsupported investigation interrupt")
+        # Command(resume=...) may itself be persisted before the interrupted
+        # node resumes; validate human text at the service boundary as well.
+        if isinstance(answer, str):
+            await self.guardrails.check(answer)
+        elif isinstance(answer, dict):
+            for key in ("comment", "text", "edited_text"):
+                value = answer.get(key)
+                if isinstance(value, str) and value:
+                    await self.guardrails.check(value)
         return await self.graph.ainvoke(Command(resume=answer), config)

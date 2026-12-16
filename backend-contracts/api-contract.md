@@ -249,6 +249,8 @@ These proposed shapes apply wherever fields are populated; `null` means not yet 
 
 `decision` is `approve`, `edit_and_approve`, or `reject`; `edited_text` is required only for `edit_and_approve`. Recheck citations and flag unsupported edits before accepting a revised report; do not silently treat edits as verified. `200` returns the finalized report status and new investigation revision. Approved reports are saved; external publication is out of scope.
 
+Graph integration note: `edit_and_approve` currently pauses for a second confirmation after checking the submitted (or existing) cited event IDs against the timeline and source store. It presents the edited text with an explicit warning that the claims have not been independently verified. The API/UI must expose this pause and accept confirm or cancel against the same report ID. A confirmed edit receives a new report ID; cancellation returns to report review. The HTTP endpoint and its status/revision semantics remain to be implemented.
+
 ## 8. Error envelope
 
 All failures use a consistent sanitized shape. `details` contains field-level explanations only where safe.

@@ -69,6 +69,8 @@ Use the existing generator's evaluation key to assess planted incidents **outsid
 2. Determine how API chooses/pins a READY dataset and how import coverage is represented for multiple dates and services.
 3. Agree exact JSON schema and versioning for public HTTP errors, event payloads, pagination and request limits.
 4. Integrate the implemented Embed 4 query vectors, scoped cosine/exact-code RRF search, Rerank 4 Fast combined top 30 and Gemini 2.5 Flash assessment. Keep weights and source validation deterministic. Failed dependencies remain explicit; do not present mock relevance as measured.
+
+   Implementation note: the current `Agents` graph integrates scoped search, grouping, Rerank 4 Fast and timeline helpers through typed batches. It does not invoke the retrieval library's Gemini assessment: investigation reasoning remains with the OCI managed Analyst and Skeptic agents as required for this project. Candidate, group-shortlist and timeline-selection caps are recorded as warnings separately from source coverage. The API/UI must expose those warnings along with the result.
 5. Define approved runbook storage, owner identity, versions, procedures and publish semantics; current catalog has no such fields.
 6. Select and test the Oracle checkpointer and schema permissions; validate target 23ai/26ai compatibility and durable review pause/resume.
 7. Agree server-side search/retry/review limits and retention for reports, checkpoints and idempotency keys.
