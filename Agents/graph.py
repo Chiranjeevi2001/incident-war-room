@@ -213,15 +213,23 @@ def instrument_node(name, fn, on_progress=None):
         if on_progress:
             try:
                 on_progress(name, status, state)
-            except Exception:
-                logger.exception("progress callback failed")
+            except Exception as exc:
+                logger.error("progress callback failed error_type=%s", type(exc).__name__)
+
+    async def async_progress(status, state):
+        task = asyncio.create_task(asyncio.to_thread(progress, status, state))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
 
     if inspect.iscoroutinefunction(fn):
         @wraps(fn)
         async def async_node(state):
             started = monotonic()
-            logger.info("investigation node=%s status=started", name)
-            progress("started", state)
+            logger.info("investigation id=%s node=%s status=started", getattr(state, 'incident_id', None), name)
+            await async_progress("started", state)
             try:
                 result = await fn(state)
             except Exception as exc:
@@ -229,13 +237,13 @@ def instrument_node(name, fn, on_progress=None):
                 from langgraph.errors import GraphInterrupt
                 if isinstance(exc, GraphInterrupt):
                     logger.info("investigation node=%s status=paused", name)
-                    progress("paused", state)
+                    await async_progress("paused", state)
                 else:
                     logger.error("investigation node=%s status=failed error_type=%s", name, type(exc).__name__)
-                    progress("failed", state)
+                    await async_progress("failed", state)
                 raise
-            logger.info("investigation node=%s status=completed elapsed_ms=%d", name, (monotonic() - started) * 1000)
-            progress("completed", state)
+            logger.info("investigation id=%s node=%s status=completed elapsed_ms=%d", getattr(state, 'incident_id', None), name, (monotonic() - started) * 1000)
+            await async_progress("completed", state)
             return result
         return async_node
 
@@ -285,21 +293,29 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
         memory = state.incident_memory
         plan = Plan.model_validate(memory['retrieval_plan'])
         validate_plan(plan, policy)
-        summary = {key: memory.get(key) for key in ('report', 'hypotheses', 'skeptic_review', 'coverage', 'retrieval_warnings')}
+        summary = {'report':(memory.get('report') or {}).get('text', '')[:1500],
+                   'hypotheses':[{'summary':item.get('summary', '')[:500], 'unknowns':[str(value)[:200] for value in item.get('unknowns', [])[:3]]} for item in (memory.get('hypotheses') or [])[:3]],
+                   'report_review':(memory.get('report_review') or {}).get('decision'),
+                   'coverage':memory.get('coverage'), 'warnings':[str(item)[:200] for item in (memory.get('retrieval_warnings') or [])[:3]]}
         await guardrails.check(json.dumps(summary, default=str))
-        route = await agent.invoke('followup_route', {'question': state.question, 'prior_questions': state.prior_questions,
+        route = await agent.invoke('followup_route', {'question': state.question, 'prior_questions': state.prior_questions, 'prior_answers':state.prior_answers,
                                    'scope': plan.model_dump(mode='json'), 'findings': summary}, FollowupRoute)
-        if route.needs_investigation:
-            await guardrails.check(route.reason)
+        await guardrails.check(route.reason)
         changed_scope = (state.incident_time is not None and not plan.window.start <= state.incident_time < plan.window.end) or (state.service_hint is not None and state.service_hint not in plan.services)
-        return {'followup_route': 'consent' if route.needs_investigation or changed_scope else 'answer', 'clarification_question': route.reason[:500]}
+        return {'followup_route': 'consent' if route.needs_investigation or changed_scope or route.new_scope else 'answer', 'followup_new_scope':route.new_scope or changed_scope, 'clarification_question': route.reason[:500]}
 
     async def followup_consent(state):
         answer = interrupt({'type': 'followup_consent', 'question': (state.clarification_question or 'This needs another investigation.') + ' Run another investigation?',
                             'reason': state.clarification_question})
         if not isinstance(answer, dict) or answer.get('decision') not in {'yes', 'no'}:
             raise ValueError('Invalid follow-up decision')
-        return {'followup_route': 'investigate' if answer['decision'] == 'yes' else 'answer'}
+        result = {'followup_route': 'investigate' if answer['decision'] == 'yes' else 'answer',
+                  'followup_declined':answer['decision'] == 'no'}
+        if answer['decision'] == 'yes':
+            result['incident_memory'] = None
+        if answer['decision'] == 'yes' and state.followup_new_scope and not state.followup_explicit_time:
+            result['incident_time'] = None
+        return result
 
     async def followup_answer(state):
         memory = state.incident_memory
@@ -311,16 +327,46 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
             raise PermissionError('Prior incident evidence is unavailable or outside scope')
         for batch in evidence_batches(events):
             await guardrails.check(batch)
-        timeline, omitted = model_evidence(events, budget=5000)
-        context = {key: memory.get(key) for key in ('report', 'hypotheses', 'skeptic_review', 'runbook', 'review', 'coverage', 'retrieval_warnings')}
+        if state.followup_declined and state.followup_new_scope:
+            previous = Report.model_validate(memory.get('report') or {})
+            if not set(previous.cited_event_ids) <= {event.event_id for event in events}:
+                raise ValueError('Prior report cites unavailable evidence')
+            report = Report(text='No additional investigation was performed. The earlier investigation found: '
+                            + previous.text + ' The earlier evidence does not establish what happened in the newly requested scope.',
+                            cited_event_ids=previous.cited_event_ids)
+            if (memory.get('report_review') or {}).get('support_verification') == 'not_independently_verified':
+                report = report.model_copy(update={'text':report.text + ' The earlier report contains edits that were not independently verified.'})
+            await guardrails.check(report.text)
+            return {'report':report, 'report_id':str(uuid4()), 'timeline':events, 'retrieval_plan':plan,
+                    'coverage':memory.get('coverage') or 'unknown', 'retrieval_warnings':memory.get('retrieval_warnings') or [],
+                    'answer_kind':'context', 'incident_memory':None, 'status':'completed'}
+        required = set((memory.get('report') or {}).get('cited_event_ids') or [])
+        timeline, omitted = model_evidence(events, required_ids=required, budget=8500)
+        runbook = memory.get('runbook') or {}
+        context = {'report':(memory.get('report') or {}).get('text', '')[:1500],
+                   'hypotheses':[{'summary':item.get('summary', '')[:500], 'unknowns':[str(value)[:200] for value in item.get('unknowns', [])[:3]]} for item in (memory.get('hypotheses') or [])[:3]],
+                   'runbook':{'id':runbook.get('id'), 'title':str(runbook.get('title') or '')[:200], 'steps':[str(step)[:400] for step in (runbook.get('steps') or [])[:5]]},
+                   'review':{'decision':(memory.get('review') or {}).get('decision')}, 'coverage':memory.get('coverage'),
+                   'report_review':{'decision':(memory.get('report_review') or {}).get('decision'), 'support_verification':(memory.get('report_review') or {}).get('support_verification')},
+                   'retrieval_warnings':[str(item)[:200] for item in (memory.get('retrieval_warnings') or [])[:3]]}
         await guardrails.check(json.dumps(context, default=str))
-        report = await agent.invoke('followup_answer', {'question':state.question, 'prior_questions':state.prior_questions,
-            'scope':plan.model_dump(mode='json'), 'findings':context, 'timeline':timeline, 'omitted_events':omitted}, Report)
-        if not set(report.cited_event_ids) <= {event['event_id'] for event in timeline}:
+        payload = {'question':state.question, 'prior_questions':state.prior_questions, 'prior_answers':state.prior_answers,
+                   'scope':plan.model_dump(mode='json'), 'findings':context, 'timeline':timeline, 'omitted_events':omitted}
+        visible_ids = {event['event_id'] for event in timeline}
+        report = await agent.invoke('followup_answer', payload, Report)
+        if not set(report.cited_event_ids) <= visible_ids:
+            payload['citation_instruction'] = 'Cite only event IDs present in the timeline. Omit citations for unsupported claims.'
+            report = await agent.invoke('followup_answer', payload, Report)
+        if not set(report.cited_event_ids) <= visible_ids:
             raise ValueError('Follow-up cites unknown evidence')
+        report = safe_sampled_count(state.question, report)
+        if state.followup_declined:
+            report = report.model_copy(update={'text':report.text + ' No additional investigation was performed; this answer uses the earlier evidence only.'})
+        elif memory.get('coverage') != 'complete' or memory.get('retrieval_warnings'):
+            report = report.model_copy(update={'text':report.text + ' The earlier investigation has coverage or search limitations.'})
         await guardrails.check(report.text)
         return {'report':report, 'report_id':str(uuid4()), 'timeline':events, 'retrieval_plan':plan,
-                'coverage':memory.get('coverage') or 'unknown', 'retrieval_warnings':memory.get('retrieval_warnings') or [], 'answer_kind':'context', 'status':'completed'}
+                'coverage':memory.get('coverage') or 'unknown', 'retrieval_warnings':memory.get('retrieval_warnings') or [], 'answer_kind':'context', 'incident_memory':None, 'status':'completed'}
 
     async def commander(state):
         validate_request(state, policy)

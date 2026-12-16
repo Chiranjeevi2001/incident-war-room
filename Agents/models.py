@@ -132,7 +132,8 @@ class Report(BaseModel):
 
 class FollowupRoute(BaseModel):
     needs_investigation: bool
-    reason: str
+    reason: str = Field(min_length=1, max_length=500)
+    new_scope: bool = False
 
 
 class PriorDecision(BaseModel):
@@ -147,11 +148,15 @@ class IncidentState(BaseModel):
     dataset_id: str
     question: str = Field(min_length=1, max_length=8000)
     prior_questions: list[str] = Field(default_factory=list, max_length=3)
+    prior_answers: list[str] = Field(default_factory=list, max_length=3)
     prior_context_event_ids: list[str] = Field(default_factory=list, max_length=30)
     prior_human_decisions: list[PriorDecision] = Field(default_factory=list, max_length=6)
     incident_memory: dict[str, Any] | None = None
     followup_route: str | None = None
     answer_kind: str | None = None
+    followup_new_scope: bool = False
+    followup_explicit_time: bool = False
+    followup_declined: bool = False
     incident_time: AwareDatetime | None = None
     timezone: str | None = None
     service_hint: str | None = None

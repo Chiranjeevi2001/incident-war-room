@@ -43,14 +43,19 @@ class Investigator:
         for question in request.prior_questions:
             reject_secret_exfiltration(question)
             await self.guardrails.check(question)
+        for answer in request.prior_answers:
+            reject_secret_exfiltration(answer)
+            await self.guardrails.check(answer)
         # Only request fields cross the API trust boundary.
         request = IncidentState(
             incident_id=request.incident_id, owner_id=self.policy.principal_id,
             dataset_id=request.dataset_id, question=request.question,
             prior_questions=request.prior_questions,
+            prior_answers=request.prior_answers,
             prior_context_event_ids=request.prior_context_event_ids,
             prior_human_decisions=request.prior_human_decisions,
             incident_memory=request.incident_memory,
+            followup_explicit_time=request.followup_explicit_time,
             incident_time=request.incident_time, timezone=request.timezone,
             service_hint=request.service_hint, environment=request.environment,
         )

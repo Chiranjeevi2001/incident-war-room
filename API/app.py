@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ from uuid import uuid4
 import oracledb
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
@@ -28,6 +29,7 @@ from .store import OracleStore, StoreError
 
 logger = logging.getLogger("payloom.api")
 STAGES = {"guard":"Validating the request", "commander":"Planning the investigation", "retrieve":"Searching authorized evidence", "rank":"Ranking evidence", "timeline":"Building the incident timeline", "analyst":"Analyzing evidence", "skeptic":"Reviewing findings", "retry":"Planning a follow-up search", "runbook":"Checking applicable runbooks", "review":"Waiting for engineer review", "gap":"Preparing a solution review", "draft":"Requesting runbook publication approval", "scribe":"Preparing the report", "report_review":"Waiting for report review", "clarify":"Waiting for incident details"}
+STAGES.update({'followup_route':'Checking the previous investigation', 'followup_consent':'Waiting for your decision', 'followup_answer':'Answering from previous findings'})
 INTERRUPT_STATUS = {"clarification":"awaiting_clarification", "remediation_review":"awaiting_remediation_review", "runbook_gap":"awaiting_solution", "report_review":"awaiting_report_review", "confirm_report_edit":"awaiting_edit_confirmation", "runbook_publication":"awaiting_runbook_approval", "followup_consent":"awaiting_followup_consent"}
 
 
@@ -187,6 +189,12 @@ async def capture_action(investigator, thread_id, snapshot):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    for name in ('payloom.api', 'Agents.graph', 'Agents.oci_agents'):
+        timing_logger = logging.getLogger(name)
+        timing_logger.setLevel(logging.INFO)
+        if not timing_logger.handlers:
+            timing_logger.addHandler(logging.StreamHandler())
+        timing_logger.propagate = False
     dataset_id = os.environ.get("PAYLOOM_DATASET_ID")
     if not dataset_id:
         raise RuntimeError("PAYLOOM_DATASET_ID must identify a READY dataset")
@@ -235,8 +243,7 @@ def progress(app, investigation_id, node, status):
     stage = STAGES.get(node)
     if stage:
         item = {"stage":node, "status":status, "message":stage}
-        app.state.store.set_progress(investigation_id, item)
-        app.state.store.append_event(investigation_id, "stage", item)
+        app.state.store.publish_progress(investigation_id, item)
 
 
 async def worker_db_call(fn, *args, **kwargs):
@@ -250,12 +257,23 @@ async def worker_db_call(fn, *args, **kwargs):
 
 
 async def queue_worker(app):
-    """Drain durable work on wakeup and periodically to avoid missed signals."""
+    """Run one investigation and one follow-up concurrently under the worker lock."""
     while True:
         app.state.worker_wake.clear()
         try:
-            for row in await worker_db_call(app.state.store.recoverable):
-                await run_record(app, row["id"], recovering=True)
+            rows = await worker_db_call(app.state.store.recoverable)
+            active_lanes = {getattr(task, 'payloom_lane', None) for task in app.state.tasks.values()}
+            for row in rows:
+                if row['id'] in app.state.tasks:
+                    continue
+                payload = json.loads(row['request']) if isinstance(row['request'], str) else row['request']
+                lane = 'followup' if 'followup_explicit_time' in payload else 'investigation'
+                if lane in active_lanes:
+                    continue
+                task = asyncio.create_task(run_record(app, row['id'], recovering=True))
+                task.payloom_lane = lane
+                app.state.tasks[row['id']] = task
+                active_lanes.add(lane)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -287,12 +305,14 @@ def start_payload(st, row, investigation_id, principal):
             decisions.append({'kind':'report', 'decision':decision, 'runbook_id':None})
     payload.update({"incident_id": investigation_id, "owner_id": principal,
                     "prior_questions": [turn["request"].get("question", "")[:1000] for turn in history[-4:-1]],
+                    "prior_answers": [((turn.get('state') or {}).get('report') or {}).get('text', '')[:1200] for turn in history[-4:-1]],
                     "prior_context_event_ids": list(dict.fromkeys(ids))[:30], 'prior_human_decisions':decisions[-6:]})
     for turn in reversed(history[:-1]):
         state = turn.get('state') or {}
-        if state.get('retrieval_plan') and state.get('report') and state.get('answer_kind') != 'context':
+        if (turn.get('status') == 'completed' and state.get('retrieval_plan') and state.get('report')
+                and state.get('answer_kind') != 'context' and not turn.get('request', {}).get('citation_lookup_id')):
             payload['incident_memory'] = {key: state.get(key) for key in
-                ('retrieval_plan', 'timeline', 'report', 'hypotheses', 'skeptic_review', 'runbook', 'review', 'coverage', 'retrieval_warnings')}
+                ('retrieval_plan', 'timeline', 'report', 'report_review', 'hypotheses', 'skeptic_review', 'runbook', 'review', 'coverage', 'retrieval_warnings')}
             break
     return payload
 
@@ -324,7 +344,7 @@ async def resolve_citation_turn(app, row, request_payload):
     text = f"Original record from {event.service} at {event.timestamp.isoformat()}: {event.message}"
     return {'status':'completed', 'retrieval_plan':plan.model_dump(mode='json'), 'timeline':[event.model_dump(mode='json')],
             'coverage':'unknown', 'retrieval_warnings':['This turn resolves one source record; it does not assess the full incident.'],
-            'report':{'text':text, 'cited_event_ids':[event_id]}, 'report_id':str(uuid4()), 'current_action':None}
+            'report':{'text':text, 'cited_event_ids':[event_id]}, 'report_id':str(uuid4()), 'answer_kind':'context', 'current_action':None}
 
 
 async def recovery_decision(investigator, thread_id, pending):
@@ -416,7 +436,10 @@ async def run_record(app, investigation_id, recovering=False):
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        logger.error("investigation execution failed id=%s type=%s", investigation_id, type(exc).__name__)
+        frames = traceback.extract_tb(exc.__traceback__)
+        site = frames[-1] if frames else None
+        logger.error("investigation execution failed id=%s type=%s function=%s line=%s", investigation_id,
+                     type(exc).__name__, site.name if site else None, site.lineno if site else None)
         safe_code = execution_error_code(exc)
         try:
             snapshot = await app.state.investigator.graph.aget_state({"configurable":{"thread_id":row["thread_id"]}})
@@ -426,6 +449,8 @@ async def run_record(app, investigation_id, recovering=False):
         await worker_db_call(st.append_event, investigation_id, "error", {"code":safe_code, "message":"Investigation could not be completed"})
     finally:
         app.state.tasks.pop(investigation_id, None)
+        if hasattr(app.state, 'worker_wake'):
+            app.state.worker_wake.set()
 
 
 @app.exception_handler(StoreError)
@@ -459,8 +484,12 @@ async def unexpected_error_handler(request, exc):
 @app.middleware("http")
 async def request_id(request, call_next):
     request.state.request_id = str(uuid4())
+    started = time.monotonic()
     response = await call_next(request)
     response.headers["X-Request-ID"] = request.state.request_id
+    route = request.scope.get('route')
+    logger.info('request id=%s method=%s route=%s status=%s elapsed_ms=%d', request.state.request_id,
+                request.method, getattr(route, 'path', 'unknown'), response.status_code, (time.monotonic() - started) * 1000)
     return response
 
 
@@ -563,9 +592,12 @@ async def get_turns(investigation_id: str, request: Request):
         raise StoreError("NOT_FOUND", "Investigation not found")
     items = []
     for turn in await asyncio.to_thread(st.turns, investigation_id):
+        snapshot = safe_state(turn["state"])
+        if turn['request'].get('citation_lookup_id'):
+            snapshot['answer_kind'] = 'context'
         items.append({"turn_id": turn["turn_id"], "sequence": turn["sequence"],
                       "status": turn["status"], "question": turn["request"].get("question"),
-                      "snapshot": safe_state(turn["state"]), "created_at": turn["created_at"],
+                      "snapshot": snapshot, "created_at": turn["created_at"],
                       "updated_at": turn["updated_at"]})
     return {"items": items}
 
@@ -586,6 +618,7 @@ async def create_turn(investigation_id: str, body: FollowupRequest, request: Req
     payload = {"dataset_id": row["dataset_id"], "environment": previous.get("environment"),
                "question": body.question, "incident_time": body.incident_time.isoformat() if body.incident_time else state.get("incident_time") or previous.get("incident_time"),
                "timezone": body.timezone or previous.get("timezone"), "service_hint": body.service_hint or previous.get("service_hint")}
+    payload['followup_explicit_time'] = body.incident_time is not None
     target = citation_target(body.question, state) if not (body.incident_time or body.service_hint) else None
     if target:
         payload['citation_lookup_id'] = target
@@ -665,6 +698,49 @@ async def get_report(investigation_id: str, request: Request):
     return {"investigation_id":investigation_id, "report_id":state.get("report_id"),
             "status":(state.get("report_review") or {}).get("decision", "draft") if state.get("report") else "not_started",
             "report":state.get("report"), "review":state.get("report_review")}
+
+
+@app.get("/api/v1/investigations/{investigation_id}/report.pdf")
+async def download_report(investigation_id: str, request: Request, turn_id: str | None = None):
+    from Agents.policy import validate_plan
+    from .report_pdf import render_report
+
+    st = store(request)
+    row = await asyncio.to_thread(st.get, investigation_id)
+    if not row or row['dataset_id'] not in request.app.state.policy.dataset_ids:
+        raise StoreError('NOT_FOUND', 'Investigation not found')
+    history = await asyncio.to_thread(st.turns, investigation_id)
+    eligible = [turn for turn in history if turn['state'].get('report') and turn['state'].get('answer_kind') != 'context'
+                and not turn['request'].get('citation_lookup_id')]
+    turn = next((item for item in eligible if item['turn_id'] == turn_id), None) if turn_id else (eligible[-1] if eligible else None)
+    if not turn:
+        raise StoreError('NOT_FOUND', 'Report not found')
+    state = turn['state']
+    try:
+        plan = Plan.model_validate(state['retrieval_plan'])
+        validate_plan(plan, request.app.state.policy)
+        await asyncio.to_thread(st.dataset, row['dataset_id'], os.getenv('PAYLOOM_DB_SCHEMA') or None, pool=request.app.state.evidence_pool)
+        ids = list(dict.fromkeys(event['event_id'] for event in state.get('timeline', [])))
+        events = await request.app.state.investigator.evidence.resolve(row['dataset_id'], ids, plan, request.app.state.policy)
+        if set(ids) != {event.event_id for event in events} or any(event.dataset_id != row['dataset_id'] or event.service not in request.app.state.policy.services or not plan.window.start <= event.timestamp < plan.window.end for event in events):
+            raise ValueError('Report evidence cannot be resolved within scope')
+        if not set(state['report'].get('cited_event_ids', [])) <= set(ids):
+            raise ValueError('Report citations cannot be resolved')
+        for batch in evidence_batches(events):
+            await request.app.state.investigator.guardrails.check(batch)
+        later = []
+        for item in history:
+            if item['sequence'] <= turn['sequence']:
+                continue
+            if item['state'].get('answer_kind') != 'context':
+                break
+            if item['status'] == 'completed':
+                later.append(item)
+        pdf = await asyncio.to_thread(render_report, turn, events, later)
+    except Exception as exc:
+        logger.warning('report generation failed type=%s', type(exc).__name__)
+        raise HTTPException(503, detail={'code':'REPORT_UNAVAILABLE', 'message':'The report is temporarily unavailable'}) from None
+    return Response(pdf, media_type='application/pdf', headers={'Content-Disposition':f'attachment; filename="PayLoom-incident-{turn["turn_id"]}.pdf"', 'Cache-Control':'no-store'})
 
 
 @app.get("/api/v1/investigations/{investigation_id}/events")

@@ -7,6 +7,11 @@ const { chromium } = require('playwright');
 
 test('workspace creates, restores, follows up and reviews a high-risk proposal', async () => {
   const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/api/v1/') && req.url.includes('/report.pdf')) {
+      res.writeHead(200, {'Content-Type':'application/pdf','Content-Disposition':'attachment; filename="incident.pdf"'});
+      res.end('%PDF-1.4\nfixture');
+      return;
+    }
     const file = req.url === '/' ? 'v1.html' : path.basename(req.url.split('?')[0]);
     const name = path.join(__dirname, '..', 'dist', file);
     if (!fs.existsSync(name)) { res.writeHead(404); res.end(); return; }
@@ -18,12 +23,22 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
   try {
     browser = await chromium.launch({executablePath:process.env.PAYLOOM_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless:true});
     const page = await browser.newPage();
+    await page.addInitScript(() => {
+      class FixtureEventSource {
+        constructor() { this.listeners = {}; window.fixtureEvents = this; setTimeout(() => this.onopen?.(), 0); }
+        addEventListener(name, listener) { this.listeners[name] = listener; }
+        close() {}
+        stage() { this.listeners.stage?.({data:JSON.stringify({stage:'analyst',message:'Analyzing evidence'})}); }
+      }
+      window.EventSource = FixtureEventSource;
+    });
     let status='completed', action=null, revision=1;
     let turns=[{turn_id:'t1',sequence:1,status:'completed',question:'Why did payments fail?',snapshot:{report:{text:'Fixture finding.',cited_event_ids:['E1']},coverage:{status:'complete'}}}];
-    const sent=[], createKeys=[];
+    const sent=[], createKeys=[], reads=[];
     let failValidationOnce=true;
     await page.route('**/api/v1/**', async route => {
       const req=route.request(), url=new URL(req.url()), endpoint=url.pathname.replace('/api/v1/','');
+      if(req.method()==='GET') reads.push(endpoint);
       const send = body => route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(body)});
       if (endpoint === 'investigation-config') return send({dataset_id:'D',services:['payments-svc'],environment:'demo'});
       if (endpoint === 'investigations' && req.method() === 'POST') {
@@ -35,6 +50,7 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
         sent.push(req.postDataJSON()); return send({investigation_id:'i'});
       }
       if (endpoint === 'investigations') return send({items:[{investigation_id:'i',question:'Why did payments fail?',status,report:turns[turns.length-1].snapshot.report}]});
+      if (endpoint.endsWith('/report.pdf')) return route.continue();
       if (endpoint.endsWith('/events')) return route.fulfill({status:200,contentType:'text/event-stream',body:': heartbeat\n\n'});
       if (endpoint.endsWith('/evidence/E1')) return send({item:{event_id:'E1',service:'payments-svc',message:'Original source record'}});
       if (endpoint.endsWith('/evidence')) return url.searchParams.has('cursor')
@@ -48,7 +64,7 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
       }
       if (endpoint.endsWith('/turns')) return send({items:turns});
       if (endpoint.endsWith('/remediation-reviews')) { sent.push(req.postDataJSON()); status='completed'; action=null; turns[1].status='completed'; turns[1].snapshot.report={text:'The selected ledger records are insufficient to establish missing entries.'}; return send({investigation_id:'i'}); }
-      if (['clarifications','solutions','runbook-publications','report-reviews','report-confirmations'].some(name => endpoint.endsWith('/'+name))) {
+      if (['clarifications','solutions','runbook-publications','report-reviews','report-confirmations','followup-decisions'].some(name => endpoint.endsWith('/'+name))) {
         sent.push(req.postDataJSON()); status='completed'; action=null; return send({investigation_id:'i'});
       }
       if (endpoint === 'investigations/i') return send({investigation_id:'i',question:'Why did payments fail?',status,revision,current_action:action,report:turns[turns.length-1].snapshot.report});
@@ -62,11 +78,21 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
     await page.getByRole('button',{name:'Send'}).click();
     await page.getByText('Fixture finding.').waitFor();
     assert.equal(createKeys[0],createKeys[1]);
+    await page.waitForTimeout(900);
+    const beforeStage=reads.length;
+    await page.evaluate(() => window.fixtureEvents.stage());
+    await page.waitForTimeout(500);
+    assert.equal(reads.length,beforeStage,'A progress stage should not reload investigation data');
     await page.getByRole('button',{name:'Report',exact:true}).click();
     await page.getByRole('heading',{name:'Investigation report'}).waitFor();
-    await page.getByRole('button',{name:'Print or save PDF'}).waitFor();
-    const pdf = await page.pdf({format:'A4'});
-    assert.equal(pdf.subarray(0,4).toString(),'%PDF');
+    const download = page.getByRole('link',{name:'Download PDF'});
+    await download.waitFor();
+    assert.match(await download.getAttribute('href'), /report\.pdf\?turn_id=t1$/);
+    const downloaded=page.waitForEvent('download');
+    await download.click();
+    const saved=await downloaded;
+    assert.match(saved.suggestedFilename(),/\.pdf$/i);
+    assert.equal(fs.readFileSync(await saved.path()).subarray(0,4).toString(),'%PDF');
     await page.getByRole('button',{name:'Close',exact:true}).click();
     await page.getByRole('button',{name:'Search chats'}).click();
     await page.getByLabel('Find a conversation').fill('payments');
@@ -94,6 +120,8 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
     assert.equal(sent[1].question,'Did the ledger miss entries?');
     assert.equal(sent[2].confirmation_runbook_id,'RB-15');
     const cases = [
+      [{type:'followup_consent',question:'Run another investigation?'}, 'Yes', 'yes', 'decision', 'Investigate further?'],
+      [{type:'followup_consent',question:'Run another investigation?'}, 'No', 'no', 'decision', 'Investigate further?'],
       [{type:'clarification',question:'When?'}, 'Submit', 'A timestamp', 'response', 'More detail needed'],
       [{type:'runbook_gap',message:'Provide a solution'}, 'Submit solution', 'Procedure', 'text', 'No matching runbook found'],
       [{type:'runbook_publication',runbook_id:'R',procedure:'Procedure'}, 'Approve', 'approve', 'decision', 'Publish proposed runbook?'],

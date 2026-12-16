@@ -74,6 +74,71 @@ class IntegratedGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.values['answer_kind'], 'context')
         self.assertEqual(calls, ['followup_route', 'followup_answer'])
 
+    async def test_yes_starts_new_scope_and_context_answer_skips_search(self):
+        found = await self.evidence.search('D', self.plan, self.policy)
+        ranked = await self.processing.rank('fraud pool change', found.chunks, self.plan, self.policy)
+        events = (await self.processing.timeline('D', ranked.chunks, ranked.groups, self.plan, self.policy)).events
+        calls = []
+        class FollowupAgent:
+            def __init__(self, needs_investigation):
+                self.needs_investigation = needs_investigation
+            async def invoke(self, role, payload, model):
+                calls.append((role, payload))
+                if role == 'followup_route':
+                    return model.model_validate({'needs_investigation':self.needs_investigation, 'new_scope':self.needs_investigation, 'reason':'A later incident needs evidence.'})
+                if role == 'followup_answer':
+                    return model.model_validate({'text':'Prior findings.', 'cited_event_ids':[payload['timeline'][0]['event_id']]})
+                if role == 'commander':
+                    return model.model_validate({'clarification_question':'When did it start?'})
+                raise AssertionError(role)
+        memory = {'retrieval_plan':self.plan.model_dump(mode='json'), 'timeline':[e.model_dump(mode='json') for e in events],
+                  'report':{'text':'Earlier findings', 'cited_event_ids':[events[0].event_id]}}
+        for needs_search in (False, True):
+            calls.clear()
+            app = Investigator(agent=FollowupAgent(needs_search), guardrails=Guard(), evidence=self.evidence,
+                               processing=self.processing, policy=self.policy, checkpointer=InMemorySaver())
+            request = IncidentState(incident_id='followup', owner_id='engineer', dataset_id='D', environment='demo',
+                                    question='What happened?', incident_time=WINDOW.start + timedelta(minutes=15), incident_memory=memory)
+            thread, _ = await app.start(request)
+            config = {'configurable':{'thread_id':thread}}
+            snapshot = await app.graph.aget_state(config)
+            if needs_search:
+                self.assertEqual(snapshot.interrupts[0].value['type'], 'followup_consent')
+                self.assertEqual([role for role, _ in calls], ['followup_route'])
+                await app.resume(thread, {'decision':'yes'})
+                snapshot = await app.graph.aget_state(config)
+                self.assertEqual(snapshot.interrupts[0].value['type'], 'clarification')
+                self.assertEqual([role for role, _ in calls], ['followup_route', 'commander'])
+                self.assertIsNone(calls[-1][1]['incident_time'])
+            else:
+                self.assertEqual(snapshot.values['status'], 'completed')
+                self.assertEqual([role for role, _ in calls], ['followup_route', 'followup_answer'])
+
+    async def test_declining_new_scope_carries_forward_prior_report_with_limit(self):
+        found = await self.evidence.search('D', self.plan, self.policy)
+        ranked = await self.processing.rank('fraud pool change', found.chunks, self.plan, self.policy)
+        events = (await self.processing.timeline('D', ranked.chunks, ranked.groups, self.plan, self.policy)).events
+        calls = []
+        class Agent:
+            async def invoke(self, role, payload, model):
+                calls.append(role)
+                self_test.assertEqual(role, 'followup_route')
+                return model.model_validate({'needs_investigation':True, 'new_scope':True, 'reason':'A different time needs investigation.'})
+        self_test = self
+        app = Investigator(agent=Agent(), guardrails=Guard(), evidence=self.evidence,
+                           processing=self.processing, policy=self.policy, checkpointer=InMemorySaver())
+        memory = {'retrieval_plan':self.plan.model_dump(mode='json'), 'timeline':[event.model_dump(mode='json') for event in events],
+                  'report':{'text':'Earlier observation.', 'cited_event_ids':[events[0].event_id]}}
+        request = IncidentState(incident_id='followup', owner_id='engineer', dataset_id='D', environment='demo',
+                                question='What happened later?', incident_memory=memory)
+        thread, _ = await app.start(request)
+        await app.resume(thread, {'decision':'no'})
+        snapshot = await app.graph.aget_state({'configurable':{'thread_id':thread}})
+        self.assertEqual(calls, ['followup_route'])
+        self.assertIn('Earlier observation.', snapshot.values['report'].text)
+        self.assertIn('does not establish what happened in the newly requested scope', snapshot.values['report'].text)
+        self.assertEqual(snapshot.values['report'].cited_event_ids, [events[0].event_id])
+
     async def test_shared_retriever_and_timeline_preserve_source_fields(self):
         found = await self.evidence.search("D", self.plan, self.policy)
         chunks = found.chunks

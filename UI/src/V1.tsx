@@ -62,6 +62,7 @@ function App(){
   const [question,setQuestion]=useState(''),[time,setTime]=useState(''),[service,setService]=useState('');
   const [response,setResponse]=useState(''),[confirmation,setConfirmation]=useState(''),[source,setSource]=useState<Json>();
   const [dialog,setDialog]=useState(''),[search,setSearch]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false),[folded,setFolded]=useState(false),[drawer,setDrawer]=useState(false);
+  const [reportTurnId,setReportTurnId]=useState('');
   const [theme,setTheme]=useState(()=>localStorage.getItem('payloom.theme') || (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
   const key=useRef<{signature:string;value:string}>(), selectedId=useRef(id), generation=useRef(0), sheet=useRef<HTMLDialogElement>(null), scroll=useRef<HTMLDivElement>(null);
   const pages=useRef<{id:string;turn:string;items:Json[];next:string|null}>({id:'',turn:'',items:[],next:null}); selectedId.current=id;
@@ -83,7 +84,7 @@ function App(){
   }
   useEffect(()=>{api('investigation-config').then(setConfig).catch(e=>setError(e.message))},[]);
   useEffect(()=>{
-    let alive=true;setRecord(undefined);setTurns([]);setEvidence([]);setSource(undefined);
+    let alive=true;setRecord(undefined);setTurns([]);setEvidence([]);setSource(undefined);setReportTurnId('');
     refresh(id,true).catch(e=>{if(alive)setError(e.message)});
     if(!id){localStorage.removeItem('payloom.v1.selected');return()=>{alive=false}};
     localStorage.setItem('payloom.v1.selected',id);
@@ -93,7 +94,11 @@ function App(){
       try{await refresh(id)}catch(e){if(alive)setError((e as Error).message)}
       finally{running=false;if(pending&&alive){pending=false;update()}}
     },300)};
-    events.onopen=update;events.addEventListener('status',update);events.addEventListener('stage',update);events.addEventListener('error',update);
+    events.onopen=update;events.addEventListener('status',update);
+    events.addEventListener('stage',(event:Event)=>{
+      try{const stage=JSON.parse((event as MessageEvent).data);if(alive&&selectedId.current===id)setRecord(current=>current?{...current,stage:stage.stage,progress_message:stage.message}:current)}catch{update()}
+    });
+    events.addEventListener('error',update);
     return()=>{alive=false;clearTimeout(timer);events.close()};
   },[id]);
   async function submit(path:string, body:Json, done:(r:Json)=>void){
@@ -148,6 +153,9 @@ function App(){
     }catch(e){setError((e as Error).message)}
   }
   const last=turns[turns.length - 1], active=!!id;
+  const reportTurns=turns.filter(turn=>turn.snapshot?.report && turn.snapshot?.answer_kind!=='context');
+  const reportTurn=reportTurns.find(turn=>turn.turn_id===reportTurnId)||reportTurns[reportTurns.length-1];
+  const selectedReport=reportTurn?.snapshot?.report || (record?.report && !last?.snapshot?.answer_kind ? record.report : undefined);
   const displayStatus=record?.progress_message || (record?.status==='completed'?'Investigation complete':nice(record?.status));
   const toggle=()=>{if(matchMedia('(max-width:830px)').matches)setDrawer(!drawer);else setFolded(!folded)};
   return <div id="layout" className={`${active?'wideAnswer':'landing'}${folded?' folded':''}${drawer?' drawer':''}`}>
@@ -157,7 +165,7 @@ function App(){
       <div className="sectionLabel">Sessions</div><div id="threads" aria-label="Previous sessions">{items.length===0?<p className="muted rail-empty">Your chats will appear here.</p>:items.map(item=><div key={item.investigation_id} className={'thread'+(id===item.investigation_id?' active':'')}><button className="threadName" onClick={()=>{setId(item.investigation_id);setDrawer(false);setError('')}}><Icon name="wave"/><span>{item.question||'Investigation'}</span></button></div>)}</div>
       <button className="navAction saved" onClick={()=>setDialog('reports')}><Icon name="file"/>Incident reports</button><div className="railFoot"><span className="database"><Icon name="data"/></span><span><b>Payment logs</b><small>{config?.services?.length || 0} services · authorized dataset</small></span></div>
     </aside><button id="scrim" aria-label="Dismiss sidebar" onClick={()=>setDrawer(false)}/>
-    <div id="room"><header className="topbar nav"><button id="toggle" className="icon" onClick={toggle} aria-label="Open sidebar"><Icon name="panel"/></button><span className="roomIcon"><Icon name="wave"/></span><span id="title">{active?(record?.question||items.find(x=>x.investigation_id===id)?.question||'Investigation'):'New chat'}</span><div className="spacer"/>{record?.report&&<button className="plain" onClick={()=>setDialog('report')}><Icon name="file"/>Report</button>}<button className="icon themeToggle" onClick={()=>setTheme(theme==='dark'?'light':'dark')} aria-label={theme==='dark'?'Switch to light mode':'Switch to dark mode'}><Icon name={theme==='dark'?'sun':'moon'}/></button></header>
+    <div id="room"><header className="topbar nav"><button id="toggle" className="icon" onClick={toggle} aria-label="Open sidebar"><Icon name="panel"/></button><span className="roomIcon"><Icon name="wave"/></span><span id="title">{active?(turns[0]?.question||record?.question||items.find(x=>x.investigation_id===id)?.question||'Investigation'):'New chat'}</span><div className="spacer"/>{selectedReport&&<button className="plain" onClick={()=>setDialog('report')}><Icon name="file"/>Report</button>}<button className="icon themeToggle" onClick={()=>setTheme(theme==='dark'?'light':'dark')} aria-label={theme==='dark'?'Switch to light mode':'Switch to dark mode'}><Icon name={theme==='dark'?'sun':'moon'}/></button></header>
       <main><section className="hero chatScene" aria-label="Incident investigation"><div id="scroll" ref={scroll}><div id="feed" role="log" aria-label="Conversation" aria-live="polite">
         {turns.map((turn,index)=>{const snap=turn.snapshot||{}, report=snap.report, hypotheses=snap.hypotheses||[], ids=report?.cited_event_ids||hypotheses.flatMap((h:Json)=>h.supporting_event_ids||[]), isLast=index===turns.length-1;
           return <article className="turn incidentTurn" key={turn.turn_id}><h3 className="user">{turn.question}</h3><div className="reply"><div className="lineTop"><Mark/><b>PayLoom</b><small>{nice(turn.status)}</small>{report?.text&&<button className="tiny copy-answer" onClick={()=>navigator.clipboard.writeText(report.text)}><Icon name="copy"/>Copy answer</button>}</div>
@@ -180,7 +188,7 @@ function App(){
       {dialog==='source'&&source&&<><h3>{source.message}</h3><dl className="fields">{[['Service',source.service],['Time',source.original_timestamp||source.timestamp],['Level',source.level],['Trace',source.trace_id],['Source',source.source_ref?.object_key],['Line',source.source_ref?.line_number],['Event ID',source.event_id]].filter(([,v])=>v!=null).map(([k,v])=><React.Fragment key={String(k)}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}</dl>{source.fields&&Object.keys(source.fields).length>0&&<details><summary>Record fields</summary><dl className="fields">{Object.entries(source.fields).map(([k,v])=><React.Fragment key={k}><dt>{nice(k)}</dt><dd>{typeof v==='object'?JSON.stringify(v):String(v)}</dd></React.Fragment>)}</dl></details>}</>}
       {dialog==='search'&&<><label htmlFor="chat-search">Find a conversation</label><input id="chat-search" value={search} onChange={e=>setSearch(e.target.value)} autoFocus/>{items.filter(item=>(item.question||'').toLowerCase().includes(search.toLowerCase())).map(item=><button className="entry" key={item.investigation_id} onClick={()=>{setId(item.investigation_id);setDialog('')}}><Icon name="wave"/><span><b>{item.question||'Investigation'}</b><small>{nice(item.status)}</small></span><Icon name="right"/></button>)}</>}
       {dialog==='reports'&&<>{items.filter(item=>item.report).map(item=><button className="entry" key={item.investigation_id} onClick={()=>{setId(item.investigation_id);setDialog('')}}><Icon name="file"/><span><b>{item.question||'Investigation'}</b><small>{nice(item.status)}</small></span><Icon name="right"/></button>)}{!items.some(item=>item.report)&&<p>No reports yet.</p>}</>}
-      {dialog==='report'&&record?.report&&<><p className="reportText">{record.report.text}</p><div className="refs">{(record.report.cited_event_ids||[]).map((eventId:string,i:number)=><button className="cite" key={eventId} onClick={()=>openSource(eventId,last?.turn_id)}>Source {i+1}</button>)}</div><ol className="print-sources">{(record.report.cited_event_ids||[]).map((eventId:string)=><li key={eventId}>{eventId}</li>)}</ol><div className="actions"><button className="control" onClick={()=>window.print()}>Print or save PDF</button></div></>}
+      {dialog==='report'&&selectedReport&&<>{reportTurns.length>1&&<label>Investigation <select aria-label="Report investigation" value={reportTurn?.turn_id||''} onChange={e=>setReportTurnId(e.target.value)}>{reportTurns.map(turn=><option key={turn.turn_id} value={turn.turn_id}>{turn.question}</option>)}</select></label>}<p className="muted">{nice(reportTurn?.snapshot?.report_review?.decision||'draft')}</p><p className="reportText">{selectedReport.text}</p><div className="refs">{(selectedReport.cited_event_ids||[]).map((eventId:string,i:number)=><button className="cite" key={eventId} onClick={()=>openSource(eventId,reportTurn?.turn_id)}>Source {i+1}</button>)}</div><div className="actions"><a className="control" href={`/api/v1/investigations/${encodeURIComponent(id)}/report.pdf${reportTurn?'?turn_id='+encodeURIComponent(reportTurn.turn_id):''}`} download="PayLoom-incident.pdf">Download PDF</a></div></>}
     </div></dialog>
   </div>
 }

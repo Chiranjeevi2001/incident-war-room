@@ -28,8 +28,8 @@ def service_error_category(exc):
     return 'other'
 
 PROMPTS = {
-    "followup_route": "Decide whether the current question requires new incident evidence beyond the supplied incident findings. Explanations and prevention advice based on existing findings do not require a new investigation. Return JSON matching the schema.",
-    "followup_answer": "Answer the current question using only the supplied incident findings and evidence. Clearly identify unknowns and avoid claims about unsearched time periods. Distinguish proposed actions from approved actions and never claim execution. Cite only supplied event IDs. Return JSON matching the schema.",
+    "followup_route": "Decide whether the current question requires new incident evidence beyond the supplied incident findings. Explanations and prevention advice based on existing findings do not require a new investigation. Set new_scope true when the question asks about a different incident or time. Return JSON matching the schema.",
+    "followup_answer": "Answer the current question using only the supplied incident findings and evidence. Clearly identify unknowns and avoid claims about unsearched time periods. Distinguish proposed actions from approved actions and never claim execution. Respect report review status and label unverified edits. Cite only supplied event IDs. Return JSON matching the schema.",
     "commander": ("Plan a bounded investigation or ask for missing time. Select only permitted services. "
                   "Make the search query answer the current question, including any named permitted service; earlier questions are context only. "
                   "Preserve any explicit error codes and event identifiers from the question verbatim. "

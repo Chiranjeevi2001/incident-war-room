@@ -132,9 +132,9 @@ class QueueWorkerTests(unittest.IsolatedAsyncioTestCase):
             count = 0
             def recoverable(self):
                 self.count += 1
-                return [{"id": "i"}] if self.count == 1 else []
+                return [{"id": "i", "request":{}}] if self.count == 1 else []
         store = Store()
-        app = SimpleNamespace(state=SimpleNamespace(store=store, worker_wake=wake))
+        app = SimpleNamespace(state=SimpleNamespace(store=store, worker_wake=wake, tasks={}))
         async def run(*args, **kwargs):
             wake.set()
             called.set()
@@ -148,6 +148,32 @@ class QueueWorkerTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self.assertGreaterEqual(store.count, 2)
+
+    async def test_followup_lane_runs_while_investigation_is_active(self):
+        wake = asyncio.Event()
+        running = set()
+        both_started = asyncio.Event()
+        release = asyncio.Event()
+        class Store:
+            def recoverable(self):
+                return [{'id':'initial','request':{}}, {'id':'followup','request':{'followup_explicit_time':False}}]
+        app = SimpleNamespace(state=SimpleNamespace(store=Store(), worker_wake=wake, tasks={}))
+        async def run(app, investigation_id, recovering=False):
+            running.add(investigation_id)
+            if len(running) == 2:
+                both_started.set()
+            await release.wait()
+        with patch('API.app.run_record', side_effect=run):
+            worker = asyncio.create_task(queue_worker(app))
+            await asyncio.wait_for(both_started.wait(), 1)
+            self.assertEqual(running, {'initial','followup'})
+            wake.set()
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(app.state.tasks), 2)
+            release.set()
+            await asyncio.gather(*app.state.tasks.values())
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
 
 class ApiRouteTests(unittest.TestCase):
@@ -280,6 +306,23 @@ class ApiRouteTests(unittest.TestCase):
         api_app.state.store.row['state'] = '{}'
         self.assertEqual(self.client.get('/api/v1/investigations/inv-1/evidence/E1?turn_id=old').status_code, 200)
         self.assertEqual(self.client.get('/api/v1/investigations/inv-1/evidence/E1?turn_id=other').status_code, 404)
+
+    def test_pdf_download_uses_selected_turn_and_reauthorizes_evidence(self):
+        from Agents.models import Event
+        plan = {'window':{'start':'2026-12-15T01:45:00+05:30','end':'2026-12-15T02:15:00+05:30'},'services':['payments-svc'],'search_query':'payment'}
+        event = Event(dataset_id='D', event_id='E1', timestamp='2026-12-15T02:00:00+05:30', service='payments-svc',
+                      level='ERROR', message='source', source_ref={'object_key':'sample.jsonl','line_number':1})
+        state = {'report':{'text':'Finding', 'cited_event_ids':['E1']}, 'timeline':[{'event_id':'E1'}], 'retrieval_plan':plan}
+        api_app.state.store.turns = lambda _: [{'turn_id':'original','sequence':1,'status':'completed','request':{'question':'Why?'},'state':state}]
+        api_app.state.evidence_pool = object()
+        api_app.state.investigator.evidence = SimpleNamespace(resolve=AsyncMock(return_value=[event]))
+        response = self.client.get('/api/v1/investigations/inv-1/report.pdf?turn_id=original')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['content-type'], 'application/pdf')
+        self.assertTrue(response.content.startswith(b'%PDF'))
+        self.assertEqual(self.client.get('/api/v1/investigations/inv-1/report.pdf?turn_id=missing').status_code, 404)
+        api_app.state.investigator.evidence.resolve.return_value = []
+        self.assertEqual(self.client.get('/api/v1/investigations/inv-1/report.pdf?turn_id=original').status_code, 503)
 
     def test_sse_replays_named_safe_events_and_event_ids(self):
         with self.client.stream("GET", "/api/v1/investigations/inv-1/events") as response:

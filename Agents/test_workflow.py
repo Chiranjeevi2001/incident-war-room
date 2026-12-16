@@ -1,4 +1,6 @@
 import json
+import asyncio
+import time
 import unittest
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -8,6 +10,23 @@ from Agents.models import Chunk, Event, EvidenceBatch, IncidentState, RankingBat
 from Agents.ports import AccessPolicy
 from Agents.service import Investigator
 from Agents.graph import model_evidence, safe_sampled_count, safe_sampled_absence, aggregate_target, measured_changes, include_relevant_measurements, include_preceding_configuration
+
+
+class ProgressResponsivenessTest(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_progress_storage_does_not_block_the_event_loop(self):
+        from Agents.graph import instrument_node
+        events = []
+        def progress(node, status, state):
+            time.sleep(0.1)
+            events.append(status)
+        async def node(state):
+            return state
+        task = asyncio.create_task(instrument_node('test', node, progress)({}))
+        started = time.monotonic()
+        await asyncio.sleep(0.02)
+        self.assertLess(time.monotonic() - started, 0.08)
+        await task
+        self.assertEqual(events, ['started', 'completed'])
 
 
 class ModelEvidenceTest(unittest.TestCase):

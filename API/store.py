@@ -280,6 +280,22 @@ class OracleStore:
             cur.execute(f"UPDATE {self.t('PAYLOOM_API_INVESTIGATIONS')} SET progress_json=:p,updated_at=:n WHERE investigation_id=:i", {"p": json.dumps(progress), "n": datetime.now(timezone.utc), "i": investigation_id})
             conn.commit()
 
+    def publish_progress(self, investigation_id, progress):
+        """Commit a progress snapshot and its ordered event together."""
+        import oracledb
+        now = datetime.now(timezone.utc)
+        with self.pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(f"SELECT investigation_id FROM {self.t('PAYLOOM_API_INVESTIGATIONS')} WHERE investigation_id=:i FOR UPDATE", {"i": investigation_id})
+            if not cur.fetchone():
+                raise StoreError("NOT_FOUND", "Investigation not found")
+            cur.setinputsizes(p=oracledb.DB_TYPE_CLOB)
+            cur.execute(f"UPDATE {self.t('PAYLOOM_API_INVESTIGATIONS')} SET progress_json=:p,updated_at=:n WHERE investigation_id=:i", {"p":json.dumps(progress), "n":now, "i":investigation_id})
+            cur.execute(f"SELECT NVL(MAX(event_id),0)+1 FROM {self.t('PAYLOOM_API_EVENTS')} WHERE investigation_id=:i", {"i":investigation_id})
+            event_id = int(cur.fetchone()[0])
+            cur.setinputsizes(d=oracledb.DB_TYPE_CLOB)
+            cur.execute(f"INSERT INTO {self.t('PAYLOOM_API_EVENTS')} VALUES (:i,:e,'stage',:d,:n)", {"i":investigation_id, "e":event_id, "d":json.dumps(progress), "n":now})
+            conn.commit()
+
     def queue_action(self, *, investigation_id, expected_revision, route, answer, principal, idem_key, body_hash):
         now = datetime.now(timezone.utc)
         import oracledb
