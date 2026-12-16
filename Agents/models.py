@@ -130,6 +130,11 @@ class Report(BaseModel):
     cited_event_ids: list[str] = Field(default_factory=list)
 
 
+class FollowupRoute(BaseModel):
+    needs_investigation: bool
+    reason: str
+
+
 class PriorDecision(BaseModel):
     kind: Literal['remediation', 'report']
     decision: Literal['approved', 'rejected', 'changes_requested', 'approve', 'reject', 'edit_and_approve', 'confirm', 'cancel']
@@ -144,6 +149,8 @@ class IncidentState(BaseModel):
     prior_questions: list[str] = Field(default_factory=list, max_length=3)
     prior_context_event_ids: list[str] = Field(default_factory=list, max_length=30)
     prior_human_decisions: list[PriorDecision] = Field(default_factory=list, max_length=6)
+    incident_memory: dict[str, Any] | None = None
+    followup_route: str | None = None
     incident_time: AwareDatetime | None = None
     timezone: str | None = None
     service_hint: str | None = None

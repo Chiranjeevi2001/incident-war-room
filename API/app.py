@@ -482,6 +482,7 @@ def public_record(row):
         action = None
     outcome = "failed" if row["status"] == "failed" else ("supported" if skeptic.get("verdict") == "supported" else "insufficient_evidence") if row["status"] == "completed" else None
     return {"investigation_id":row["id"], "dataset_id":row["dataset_id"], "status":row["status"],
+            "question":req.get("question", ""),
             "outcome":outcome,
             "revision":int(row["revision"]), "created_at":row["created_at"].isoformat(),
             "updated_at":row["updated_at"].isoformat(), "stage":(json.loads(row["progress"]) if isinstance(row.get("progress"), str) else row.get("progress") or {}).get("stage"),
@@ -691,9 +692,22 @@ async def check_human_text(request, values):
                 reject_secret_exfiltration(value)
                 await request.app.state.investigator.guardrails.check(value)
     except GuardrailRejected:
-        raise HTTPException(422, detail={"code":"CONTENT_REJECTED", "message":"Content could not be accepted"}) from None
-    except Exception:
-        raise HTTPException(503, detail={"code":"GUARDRAIL_UNAVAILABLE", "message":"Content validation is unavailable; try again later"}) from None
+        raise HTTPException(422, detail={"code":"CONTENT_REJECTED", "message":"This text could not be accepted by the safety checks. Remove sensitive values or rephrase and try again."}) from None
+    except Exception as exc:
+        status = getattr(exc, "status", None)
+        logger.warning("content validation failed error_type=%s service_status=%s",
+                       type(exc).__name__, status if isinstance(status, int) else None)
+        if status == 401:
+            message = "OCI session authentication failed. Your text was not submitted. Refresh the OCI session and try again."
+        elif status == 403:
+            message = "OCI denied access to content validation. Your text was not submitted. Check the configured access permissions."
+        elif status == 429:
+            message = "OCI content validation is busy. Your text was not submitted. Wait a moment and try again."
+        elif isinstance(status, int) and 500 <= status <= 599:
+            message = "OCI content validation is temporarily unavailable. Your text was not submitted. Try again in a moment."
+        else:
+            message = "We couldn't check this text because content validation is unavailable. Your text was not submitted. Check the OCI connection and try again."
+        raise HTTPException(503, detail={"code":"GUARDRAIL_UNAVAILABLE", "message":message}) from None
 
 
 async def enqueue_action(request, investigation_id, route, body, answer, idem_key):

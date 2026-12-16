@@ -5,55 +5,46 @@ const { chromium } = require('playwright');
     const page = await browser.newPage({ timezoneId:'Asia/Kolkata' });
     page.setDefaultTimeout(900000);
     await page.goto(process.env.PAYLOOM_TEST_URL);
-    await page.getByLabel('Incident question').fill('Why did payments fail?');
+    await page.getByLabel('Incident question').fill('Why did payments fail around 02:00?');
+    await page.getByText('Time and service').click();
     await page.locator('input[type=datetime-local]').fill('2026-12-15T02:00');
-    await page.getByRole('button',{name:'Send'}).click();
-    await page.getByRole('heading',{name:'Why did payments fail?'}).waitFor();
-    for (let i=0; i<5; i++) {
-      const heading = page.locator('h2').filter({hasText:'Engineer decision:'});
-      const done = page.locator('p[role=status]').filter({hasText:'completed'});
-      const failed = page.locator('p[role=status]').filter({hasText:/failed|recovery_required/});
-      await Promise.race([heading.waitFor(),done.waitFor(),failed.waitFor()]);
-      if (await failed.isVisible()) throw Error('Investigation failed before review: ' + (await failed.textContent()));
-      if (await done.isVisible()) break;
-      const title = await heading.textContent();
-      if (title.includes('clarification')) { await page.getByLabel('Decision text').fill('15 December 2026 at 02:00 Asia/Kolkata'); await page.getByRole('button',{name:'submit',exact:true}).click(); }
-      else if (title.includes('remediation_review')) await page.getByRole('button',{name:'approved',exact:true}).click();
-      else if (title.includes('runbook_gap')) await page.getByRole('button',{name:'skip',exact:true}).click();
-      else if (title.includes('report_review')) await page.getByRole('button',{name:'approve',exact:true}).click();
-      else throw Error('Unexpected review phase');
-      await heading.waitFor({state:'detached'});
+    await page.getByRole('button',{name:'Send',exact:true}).click();
+    async function completeReview(turnHeading) {
+      for (let i=0;i<6;i++) {
+        const card=page.locator('.review-card');
+        const done=turnHeading.locator('..').locator('.lineTop small').filter({hasText:'completed'});
+        const failed=page.locator('.status-error');
+        await Promise.race([card.waitFor(),done.waitFor(),failed.waitFor()]);
+        if(await failed.isVisible()) throw Error('Investigation failed: '+await failed.textContent());
+        if(await done.isVisible()) return;
+        const title=await card.locator('h2').textContent();
+        if(title==='More detail needed'){await card.getByLabel('Decision text').fill('15 December 2026 at 02:00 Asia/Kolkata');await card.getByRole('button',{name:'Submit',exact:true}).click()}
+        else if(title==='Review suggested runbook'){if(await card.getByLabel('Runbook ID confirmation').isVisible())throw Error('High-risk runbook requires human review');await card.getByRole('button',{name:'Reject',exact:true}).click()}
+        else if(title==='No matching runbook found')await card.getByRole('button',{name:'Skip',exact:true}).click();
+        else if(title==='Review the report')await card.getByRole('button',{name:'Approve report',exact:true}).click();
+        else throw Error('Unexpected review phase: '+title);
+        await card.waitFor({state:'detached'});
+      }
+      throw Error('Review did not complete');
     }
-    await page.locator('p[role=status]').filter({hasText:'completed'}).waitFor();
-    await page.getByText(/Original evidence/).click();
-    const evidenceButton = page.locator('details button').first();
-    await evidenceButton.click();
-    await page.getByRole('heading',{name:/Original source:/}).waitFor();
+    const initial=page.getByRole('heading',{name:'Why did payments fail around 02:00?'});
+    await initial.waitFor();await completeReview(initial);
+    const initialTurn=initial.locator('..'), initialText=await initialTurn.locator('.answer-text').textContent();
+    console.log('Initial report:',initialText);
+    if(!/sample/i.test(initialText))throw Error('Missing search limitation');
+    if(/every payment succeeded|all payments succeeded/i.test(initialText))throw Error('Unsupported universal success claim');
+    if(!/payment|fraud|pool/i.test(initialText))throw Error('Initial answer did not address the question');
+    await initialTurn.getByRole('button',{name:'Source 1'}).click();
+    await page.getByRole('heading',{name:'Original source'}).waitFor();
     await page.getByRole('button',{name:'Close source'}).click();
-    await page.reload();
-    await page.getByRole('heading',{name:'Why did payments fail?'}).waitFor();
+    await page.reload();await page.getByRole('heading',{name:'Why did payments fail around 02:00?'}).waitFor();
     await page.getByLabel('Incident question').fill('Did the ledger miss entries?');
-    await page.getByRole('button',{name:'Send'}).click();
-    const followupTurn=page.getByRole('heading',{name:'Did the ledger miss entries?'}).locator('..');
-    await followupTurn.waitFor();
-    for (let i=0; i<5; i++) {
-      const heading=page.locator('h2').filter({hasText:'Engineer decision:'});
-      const done=followupTurn.locator('p').filter({hasText:/^completed$/});
-      const failed=page.locator('p[role=status]').filter({hasText:/failed|recovery_required/});
-      await Promise.race([heading.waitFor(),done.waitFor(),failed.waitFor()]);
-      if (await failed.isVisible()) throw Error('Follow-up failed: '+(await failed.textContent()));
-      if (await done.isVisible()) break;
-      const title=await heading.textContent();
-      if (title.includes('clarification')) { await page.getByLabel('Decision text').fill('15 December 2026 at 02:00 Asia/Kolkata'); await page.getByRole('button',{name:'submit',exact:true}).click(); }
-      else if (title.includes('remediation_review')) { const confirmation=page.getByLabel('Runbook ID confirmation'); if (await confirmation.isVisible()) { const prompt=JSON.parse(await heading.locator('..').locator('pre').first().textContent()); await confirmation.fill(prompt.runbook.id); } await page.getByRole('button',{name:'approved',exact:true}).click(); }
-      else if (title.includes('runbook_gap')) await page.getByRole('button',{name:'skip',exact:true}).click();
-      else if (title.includes('report_review')) await page.getByRole('button',{name:'approve',exact:true}).click();
-      else throw Error('Unexpected follow-up review phase');
-      await heading.waitFor({state:'detached'});
-    }
-    await followupTurn.locator('p').filter({hasText:/^completed$/}).waitFor();
-    const turnText=(await followupTurn.locator('p').allTextContents()).join(' ');
-    if (!/ledger|entries/i.test(turnText || '')) throw Error('Follow-up did not address the ledger question');
-    console.log('Live browser: initial workflow, evidence, reload and ledger follow-up completed');
+    await page.getByRole('button',{name:'Send',exact:true}).click();
+    const follow=page.getByRole('heading',{name:'Did the ledger miss entries?'});
+    await follow.waitFor();await completeReview(follow);
+    const followText=await follow.locator('..').locator('.answer-text').textContent();
+    console.log('Follow-up report:',followText);
+    if(!/ledger|entries/i.test(followText)||!/sample/i.test(followText)||/every payment succeeded|all payments succeeded/i.test(followText))throw Error('Unsafe or irrelevant follow-up');
+    console.log('Live browser: prototype workspace, source, reload and ledger follow-up completed');
   } finally { await browser.close(); }
-})().catch(e => { console.error('Live browser failed:',e.message); process.exitCode=1; });
+})().catch(e=>{console.error('Live browser failed:',e.message);process.exitCode=1});

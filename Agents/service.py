@@ -41,6 +41,7 @@ class Investigator:
         reject_secret_exfiltration(request.question)
         await self.guardrails.check(request.question)
         for question in request.prior_questions:
+            reject_secret_exfiltration(question)
             await self.guardrails.check(question)
         # Only request fields cross the API trust boundary.
         request = IncidentState(
@@ -49,6 +50,7 @@ class Investigator:
             prior_questions=request.prior_questions,
             prior_context_event_ids=request.prior_context_event_ids,
             prior_human_decisions=request.prior_human_decisions,
+            incident_memory=request.incident_memory,
             incident_time=request.incident_time, timezone=request.timezone,
             service_hint=request.service_hint, environment=request.environment,
         )
@@ -77,6 +79,9 @@ class Investigator:
         if kind == "clarification":
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError("Clarification must be nonempty text")
+        elif kind == "followup_consent":
+            if not isinstance(answer, dict) or set(answer) != {"decision"} or answer["decision"] not in {"yes", "no"}:
+                raise ValueError("Follow-up decision must be yes or no")
         elif kind == "runbook_publication":
             if not isinstance(answer, dict) or set(answer) != {"decision"} or answer.get("decision") not in {"approve", "reject"}:
                 raise ValueError("Runbook publication decision must be approve or reject")
@@ -126,11 +131,13 @@ class Investigator:
         # Command(resume=...) may itself be persisted before the interrupted
         # node resumes; validate human text at the service boundary as well.
         if isinstance(answer, str):
+            reject_secret_exfiltration(answer)
             await self.guardrails.check(answer)
         elif isinstance(answer, dict):
             for key in ("comment", "text", "edited_text"):
                 value = answer.get(key)
                 if isinstance(value, str) and value:
+                    reject_secret_exfiltration(value)
                     await self.guardrails.check(value)
         return await self.graph.ainvoke(Command(resume=answer), config)
 

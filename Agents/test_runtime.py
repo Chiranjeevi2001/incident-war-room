@@ -1,11 +1,13 @@
 """Configuration and resource-lifecycle tests with no network calls."""
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from Agents.runtime import configured_investigator, pool_options
+from Agents.runtime import ReloadingSecurityTokenSigner, configured_investigator, pool_options
 from Agents.models import Window
 from Agents.ports import AccessPolicy
 from Agents.oracle_evidence import OracleEvidence
@@ -17,6 +19,53 @@ class EvidenceSchemaTest(unittest.TestCase):
         self.assertEqual(evidence.store.table("PLP1_DATASETS"), '"PAYLOOMADMIN".PLP1_DATASETS')
         with self.assertRaises(ValueError):
             OracleEvidence(Mock(), Mock(), "fixture", schema="bad.schema", models=Mock())
+
+
+class SessionSignerTest(unittest.TestCase):
+    def test_refreshed_token_is_used_for_subsequent_requests(self):
+        with TemporaryDirectory() as directory:
+            token_path, key_path = Path(directory)/'token', Path(directory)/'key'
+            token_path.write_text('first-token')
+            key_path.write_text('fixture-key')
+            first, second = Mock(return_value='first-signed'), Mock(return_value='second-signed')
+            with patch('Agents.runtime.oci.signer.load_private_key_from_file', return_value=object()) as load, \
+                 patch('Agents.runtime.oci.auth.signers.SecurityTokenSigner', side_effect=[first,second]) as make:
+                signer = ReloadingSecurityTokenSigner(token_path, key_path)
+                self.assertEqual(signer('request-1'), 'first-signed')
+                token_path.write_text('second-token')
+                self.assertEqual(signer('request-2'), 'second-signed')
+                self.assertEqual(signer('request-3'), 'second-signed')
+            self.assertEqual(load.call_count, 2)
+            self.assertEqual(make.call_count, 2)
+            second.assert_any_call('request-2', enforce_content_headers=True)
+
+    def test_empty_refreshed_token_fails_closed(self):
+        with TemporaryDirectory() as directory:
+            token_path, key_path = Path(directory)/'token', Path(directory)/'key'
+            token_path.write_text('first-token')
+            key_path.write_text('fixture-key')
+            with patch('Agents.runtime.oci.signer.load_private_key_from_file', return_value=object()), \
+                 patch('Agents.runtime.oci.auth.signers.SecurityTokenSigner', return_value=Mock()):
+                signer = ReloadingSecurityTokenSigner(token_path, key_path)
+                token_path.write_text('')
+                with self.assertRaisesRegex(ValueError, 'session token is unavailable'):
+                    signer('request')
+
+    def test_replaced_key_is_reloaded_even_if_token_is_unchanged(self):
+        with TemporaryDirectory() as directory:
+            token_path, key_path = Path(directory)/'token', Path(directory)/'key'
+            token_path.write_text('first-token')
+            key_path.write_text('first-key')
+            first, second = Mock(), Mock()
+            with patch('Agents.runtime.oci.signer.load_private_key_from_file', return_value=object()) as load, \
+                 patch('Agents.runtime.oci.auth.signers.SecurityTokenSigner', side_effect=[first,second]):
+                signer = ReloadingSecurityTokenSigner(token_path, key_path)
+                replacement = Path(directory)/'replacement'
+                replacement.write_text('replacement-key')
+                replacement.replace(key_path)
+                signer('request')
+            self.assertEqual(load.call_count, 2)
+            second.assert_called_once_with('request', enforce_content_headers=True)
 
 
 class PoolOptionsTest(unittest.TestCase):

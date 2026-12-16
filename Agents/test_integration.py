@@ -59,6 +59,29 @@ class IntegratedGraphTests(unittest.IsolatedAsyncioTestCase):
         resolved = await self.evidence.resolve("D", [e.event_id for e in events], self.plan, self.policy)
         self.assertEqual({e.event_id for e in events}, {e.event_id for e in resolved})
 
+    async def test_failover_plan_adds_authorized_direct_dependency(self):
+        class FailoverAgent(IncidentAgent):
+            async def invoke(self, role, payload, model):
+                if role == 'commander':
+                    return model.model_validate({'plan': {'window': WINDOW.model_dump(),
+                        'services':['ledger-svc'], 'search_query':'ledger retry exhausted'}})
+                if role == 'analyst':
+                    return model.model_validate({'hypotheses':[]})
+                if role == 'skeptic':
+                    return model.model_validate({'verdict':'insufficient_evidence', 'reason':'Fixture'})
+                return await super().invoke(role, payload, model)
+        app = Investigator(agent=FailoverAgent(), guardrails=Guard(), evidence=self.evidence,
+                           processing=self.processing, policy=self.policy, checkpointer=InMemorySaver())
+        request = IncidentState(incident_id='dependency', owner_id='engineer', dataset_id='D',
+            environment='demo', question='Why did ledger retries exhaust during failover?',
+            incident_time=WINDOW.start + timedelta(minutes=15))
+        thread, _ = await app.start(request)
+        snapshot = await app.graph.aget_state({'configurable':{'thread_id':thread}})
+        plan = snapshot.values['retrieval_plan']
+        self.assertIn('db-proxy', plan.services)
+        self.assertIn('failover', plan.search_query)
+        self.assertTrue(set(plan.services) <= self.policy.services)
+
     async def test_real_adapter_reports_search_and_group_selection_caps(self):
         template = self.store.all[0]
         events = [template.model_copy(update={"event_id": f"E{1000 + i}", "service": "fraud-svc",
@@ -123,6 +146,33 @@ class IntegratedGraphTests(unittest.IsolatedAsyncioTestCase):
         ranked = await processing.rank('How many payments exhausted ledger retries?', found.chunks, plan, self.policy)
         selected = {eid for group in ranked.groups for eid in group['event_ids']}
         self.assertTrue({'target-40', 'target-41'} <= selected)
+
+    async def test_failover_question_preserves_failover_and_recovery_context(self):
+        class DownrankContext(FakeAI):
+            def rerank(self, question, groups, top_n):
+                indices = sorted(range(len(groups)), key=lambda i: any(
+                    name in groups[i].text for name in ('primary_failover', 'primary_available')))
+                return [(i, .5) for i in indices[:top_n]]
+        template = self.store.all[0]
+        events = []
+        for i in range(44):
+            event_type = ('primary_failover' if i == 42 else 'primary_available' if i == 43
+                          else 'ledger_write_retry_exhausted')
+            service = 'db-proxy' if i >= 42 else 'ledger-svc'
+            events.append(template.model_copy(update={
+                'event_id': f'context-{i}', 'service': service,
+                'timestamp': (WINDOW.start + timedelta(minutes=10, seconds=i)).isoformat(),
+                'trace_id': f'context-trace-{i}', 'level': 'ERROR' if i < 42 else 'INFO',
+                'fields': {'event': event_type, 'payment_id': f'p-{i}'},
+                'source_ref': template.source_ref.model_copy(update={'line_number': i + 1})}))
+        evidence = OracleEvidence(None, None, None, store=MemoryStore(events), models=DownrankContext())
+        processing = SharedProcessing(evidence)
+        plan = self.plan.model_copy(update={'services': ['ledger-svc', 'db-proxy']})
+        found = await evidence.search('D', plan, self.policy)
+        ranked = await processing.rank('How many payments exhausted ledger retries during failover?', found.chunks, plan, self.policy)
+        selected = {eid for group in ranked.groups for eid in group['event_ids']}
+        self.assertTrue({'context-42', 'context-43'} <= selected)
+        self.assertLessEqual(len(ranked.groups), 12)
 
     async def test_group_reranking_is_not_lost_when_a_chunk_contains_many_traces(self):
         class PickLastGroup(FakeAI):

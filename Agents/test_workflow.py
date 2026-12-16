@@ -295,6 +295,17 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before.config["configurable"]["checkpoint_id"], after.config["configurable"]["checkpoint_id"])
         self.assertEqual(after.interrupts[0].value["type"], "clarification")
 
+    async def test_credential_value_in_resume_is_not_checkpointed(self):
+        from Agents.guardrails import GuardrailRejected
+        state = IncidentState(incident_id="INC-marker", owner_id="user", dataset_id="data", question="Why?", environment="demo")
+        thread, _ = await self.app.start(state)
+        config = {"configurable": {"thread_id": thread}}
+        before = await self.app.graph.aget_state(config)
+        with self.assertRaises(GuardrailRejected):
+            await self.app.resume(thread, "token=synthetic-marker")
+        after = await self.app.graph.aget_state(config)
+        self.assertEqual(before.config["configurable"]["checkpoint_id"], after.config["configurable"]["checkpoint_id"])
+
     async def test_unexpected_review_field_is_not_checkpointed(self):
         state = IncidentState(incident_id="INC-extra", owner_id="user", dataset_id="data", question="Why?", environment="demo", incident_time="2026-12-14T20:30:00Z")
         thread, _ = await self.app.start(state)

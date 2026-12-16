@@ -27,6 +27,8 @@ def code_pattern(query: str) -> str | None:
     normalized = re.sub(r'[^a-z0-9]+', ' ', query.lower())
     if 'ledger' in normalized and 'retr' in normalized and any(term in normalized for term in ('exhaust', 'fail', 'retry')):
         events.append('ledger_write_retry_exhausted')
+    if re.search(r'\bfailover\b', normalized):
+        events.extend(('primary_failover', 'primary_available'))
     parts = codes + [r'(HTTP[[:space:]]+|"status"[[:space:]]*:[[:space:]]*)' + n for n in http] + events
     if not parts:
         return None

@@ -303,6 +303,16 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
             raise ValueError("Commander returned neither a plan nor a clarification")
         if not set(result.plan.services) <= known_services:
             raise PermissionError("Plan includes an unknown service")
+        # Failovers can occur in an upstream service's direct dependency.
+        # Keep expansion within the caller's authorized service map.
+        if re.search(r'\bfailover\b', state.question, re.IGNORECASE):
+            dependencies = {dependency for service in result.plan.services
+                            for dependency in permitted_map["services"].get(service, {}).get("calls", [])}
+            services = list(dict.fromkeys([*result.plan.services, *sorted(dependencies)]))
+            query = result.plan.search_query
+            if not re.search(r'\bfailover\b', query, re.IGNORECASE):
+                query = (query[:7991] + ' failover').strip()
+            result.plan = result.plan.model_copy(update={'services': services, 'search_query': query})
         if state.investigation_round == 0:
             result.plan.window = Window(start=resolved_time - timedelta(minutes=15),
                                         end=resolved_time + timedelta(minutes=15))

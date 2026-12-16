@@ -1,6 +1,7 @@
 """Create OCI-backed investigator dependencies from local configuration."""
 import os
 import logging
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -18,6 +19,35 @@ from .service import Investigator
 logger = logging.getLogger(__name__)
 
 
+class ReloadingSecurityTokenSigner(oci.auth.signers.SecurityTokenSigner):
+    """Use the current on-disk OCI session when signing each new request."""
+    def __init__(self, token_path, key_path, pass_phrase=None):
+        self.token_path = Path(token_path).expanduser()
+        self.key_path = Path(key_path).expanduser()
+        self.pass_phrase = pass_phrase
+        self._lock = threading.Lock()
+        self._token = None
+        self._key_version = None
+        self._delegate = None
+        self._current_signer()
+
+    def _current_signer(self):
+        with self._lock:
+            token = self.token_path.read_text().strip()
+            if not token:
+                raise ValueError("OCI session token is unavailable")
+            stat = self.key_path.stat()
+            key_version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if self._delegate is None or token != self._token or key_version != self._key_version:
+                key = oci.signer.load_private_key_from_file(str(self.key_path), self.pass_phrase)
+                delegate = oci.auth.signers.SecurityTokenSigner(token, key)
+                self._delegate, self._token, self._key_version = delegate, token, key_version
+            return self._delegate
+
+    def __call__(self, request, enforce_content_headers=True):
+        return self._current_signer()(request, enforce_content_headers=enforce_content_headers)
+
+
 def required(name):
     value = os.environ.get(name)
     if not value:
@@ -31,9 +61,7 @@ def sdk_config():
     if os.environ.get("PAYLOOM_OCI_KEY_FILE"):
         config["key_file"] = str(Path(os.environ["PAYLOOM_OCI_KEY_FILE"]).expanduser())
     if config.get("security_token_file"):
-        token = Path(config["security_token_file"]).expanduser().read_text().strip()
-        key = oci.signer.load_private_key_from_file(config["key_file"], config.get("pass_phrase"))
-        return config, oci.auth.signers.SecurityTokenSigner(token, key)
+        return config, ReloadingSecurityTokenSigner(config["security_token_file"], config["key_file"], config.get("pass_phrase"))
     return config, None
 
 

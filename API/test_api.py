@@ -69,6 +69,7 @@ class ApiProjectionTests(unittest.TestCase):
                "error_code":None, "thread_id":"private-thread"}
         result = public_record(row)
         self.assertEqual(result["stage"], "retrieve")
+        self.assertEqual(result["question"], "why")
         self.assertNotIn("thread_id", result)
 
     def test_accepted_action_is_not_shown_as_still_pending(self):
@@ -201,6 +202,34 @@ class ApiRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code,422)
         self.assertFalse(api_app.state.store.created)
         api_app.state.investigator.guardrails.check.assert_not_awaited()
+
+    def test_credential_value_never_reaches_storage_or_guardrails(self):
+        response = self.client.post('/api/v1/investigations', headers={'Idempotency-Key':'planted-value'},
+                                    json={'dataset_id':'D','question':'Why did token=synthetic-marker fail?'})
+        self.assertEqual(response.status_code, 422)
+        self.assertFalse(api_app.state.store.created)
+        api_app.state.investigator.guardrails.check.assert_not_awaited()
+
+    def test_validation_authentication_failure_explains_next_step_without_service_details(self):
+        from oci.exceptions import ServiceError
+        api_app.state.investigator.guardrails.check.side_effect = ServiceError(401, 'NotAuthenticated', {}, 'private service detail')
+        with self.assertLogs('payloom.api', level='WARNING') as logs:
+            response = self.client.post('/api/v1/investigations', headers={'Idempotency-Key':'expired-session'},
+                                        json={'dataset_id':'D','question':'What happened?'})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn('OCI session authentication failed', response.json()['error']['message'])
+        self.assertIn('not submitted', response.json()['error']['message'])
+        self.assertNotIn('private service detail', response.text + ' '.join(logs.output))
+        self.assertFalse(api_app.state.store.created)
+
+    def test_validation_unavailable_does_not_blame_the_question(self):
+        api_app.state.investigator.guardrails.check.side_effect = RuntimeError('private internal details')
+        response = self.client.post('/api/v1/investigations', headers={'Idempotency-Key':'validation-down'},
+                                    json={'dataset_id':'D','question':'What happened?'})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn('content validation is unavailable', response.json()['error']['message'])
+        self.assertIn('not submitted', response.json()['error']['message'])
+        self.assertNotIn('private internal details', response.text)
 
     def test_idempotent_replay_does_not_depend_on_guardrail_availability(self):
         api_app.state.store.replay = {"investigation_id":"inv-1", "status":"queued", "revision":2}

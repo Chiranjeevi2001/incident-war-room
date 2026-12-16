@@ -28,6 +28,8 @@ def service_error_category(exc):
     return 'other'
 
 PROMPTS = {
+    "followup_route": "Decide whether the current question requires new incident evidence beyond the supplied incident findings. Explanations and prevention advice based on existing findings do not require a new investigation. Return JSON matching the schema.",
+    "followup_answer": "Answer the current question using only the supplied incident findings and evidence. Clearly identify unknowns and avoid claims about unsearched time periods. Distinguish proposed actions from approved actions and never claim execution. Cite only supplied event IDs. Return JSON matching the schema.",
     "commander": ("Plan a bounded investigation or ask for missing time. Select only permitted services. "
                   "Make the search query answer the current question, including any named permitted service; earlier questions are context only. "
                   "Preserve any explicit error codes and event identifiers from the question verbatim. "
@@ -58,10 +60,11 @@ class AgentOutputError(RuntimeError):
 class OciAgents:
     def __init__(self, client, endpoint_ids: dict[str, str]):
         self.client = client
-        missing = {role for role in PROMPTS if not endpoint_ids.get(role, "").strip()}
+        missing = {role for role in PROMPTS if role not in {"followup_route", "followup_answer"} and not endpoint_ids.get(role, "").strip()}
         if missing:
             raise ValueError(f"Missing OCI agent endpoints for roles: {sorted(missing)}")
         self.endpoint_ids = dict(endpoint_ids)
+        self.endpoint_ids.update(followup_route=endpoint_ids["commander"], followup_answer=endpoint_ids["scribe"])
 
     def _chat(self, endpoint, prompt):
         """Use a fresh session only when the OCI endpoint requires one."""
