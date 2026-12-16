@@ -1,0 +1,277 @@
+{
+  "date": "2026-12-15",
+  "sources": [
+    {
+      "key": "synthetic/payloom/api-gateway/2026-12-15_log.jsonl",
+      "source_id": "0c4dbb1f7a24a29f4d62b615b1e5b8b61cd810de476dc5be43b527f79781fb1f"
+    },
+    {
+      "key": "synthetic/payloom/db-proxy/2026-12-15_log.jsonl",
+      "source_id": "b2b2642fc2f0abf7449d40dacf5737eb7bec81f81008068dacd378745a659bb8"
+    },
+    {
+      "key": "synthetic/payloom/deploy-svc/2026-12-15_log.jsonl",
+      "source_id": "f0981d7e60d7ae2ff9b7416b0a389935e0517feda001e0da78374051adb718ed"
+    },
+    {
+      "key": "synthetic/payloom/fraud-svc/2026-12-15_log.jsonl",
+      "source_id": "2cf24aad16883d8e4b8c779289f5a601353aed9e146fc92db8039fd2912f4714"
+    },
+    {
+      "key": "synthetic/payloom/ledger-svc/2026-12-15_log.jsonl",
+      "source_id": "90d2203164003cfaa8301ffdba76c8f4efca2ba86e1f2ffce7b0c7724075ff47"
+    },
+    {
+      "key": "synthetic/payloom/payments-svc/2026-12-15_log.jsonl",
+      "source_id": "7414de09885709a1969b51b6c88bf550d70a28c9a6c290985010661f51fb326b"
+    }
+  ],
+  "events": [
+    {
+      "key": "synthetic/payloom/api-gateway/2026-12-15_log.jsonl",
+      "line": 1724,
+      "record": {
+        "timestamp": "2026-12-15T01:45:32.506+05:30",
+        "level": "INFO",
+        "service": "api-gateway",
+        "trace_id": "a000000dc5a0579b",
+        "message": "Merchant checkout request received",
+        "fields": {
+          "payment_id": "PAY-000000dc5a-0579b",
+          "local_work_ms": 20,
+          "event": "checkout_started"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/payments-svc/2026-12-15_log.jsonl",
+      "line": 4020,
+      "record": {
+        "timestamp": "2026-12-15T01:45:32.586+05:30",
+        "level": "INFO",
+        "service": "payments-svc",
+        "trace_id": "a000000dc5a0579b",
+        "message": "Payment created",
+        "fields": {
+          "payment_id": "PAY-000000dc5a-0579b",
+          "local_work_ms": 10,
+          "event": "payment_created"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/fraud-svc/2026-12-15_log.jsonl",
+      "line": 1723,
+      "record": {
+        "timestamp": "2026-12-15T01:45:32.626+05:30",
+        "level": "INFO",
+        "service": "fraud-svc",
+        "trace_id": "a000000dc5a0579b",
+        "message": "Fraud score returned",
+        "fields": {
+          "payment_id": "PAY-000000dc5a-0579b",
+          "local_work_ms": 13,
+          "risk_score": 17,
+          "risk_decision": "allow",
+          "event": "risk_scored"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/payments-svc/2026-12-15_log.jsonl",
+      "line": 4021,
+      "record": {
+        "timestamp": "2026-12-15T01:45:32.666+05:30",
+        "level": "INFO",
+        "service": "payments-svc",
+        "trace_id": "a000000dc5a0579b",
+        "message": "Payment authorized after fraud check",
+        "fields": {
+          "payment_id": "PAY-000000dc5a-0579b",
+          "local_work_ms": 24,
+          "event": "authorized"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/db-proxy/2026-12-15_log.jsonl",
+      "line": 377,
+      "record": {
+        "timestamp": "2026-12-15T01:45:32.706+05:30",
+        "level": "INFO",
+        "service": "db-proxy",
+        "trace_id": "a000000dc5a0579b",
+        "message": "Ledger write forwarded to primary",
+        "fields": {
+          "payment_id": "PAY-000000dc5a-0579b",
+          "local_work_ms": 5,
+          "event": "database_write"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/ledger-svc/2026-12-15_log.jsonl",
+      "line": 957,
+      "record": {
+        "timestamp": "2026-12-15T01:45:32.746+05:30",
+        "level": "INFO",
+        "service": "ledger-svc",
+        "trace_id": "a000000dc5a0579b",
+        "message": "Payment entry committed to ledger",
+        "fields": {
+          "payment_id": "PAY-000000dc5a-0579b",
+          "local_work_ms": 16,
+          "event": "write_committed"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/payments-svc/2026-12-15_log.jsonl",
+      "line": 4022,
+      "record": {
+        "timestamp": "2026-12-15T01:45:32.786+05:30",
+        "level": "INFO",
+        "service": "payments-svc",
+        "trace_id": "a000000dc5a0579b",
+        "message": "Payment completed",
+        "fields": {
+          "payment_id": "PAY-000000dc5a-0579b",
+          "local_work_ms": 4,
+          "event": "payment_completed"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/deploy-svc/2026-12-15_log.jsonl",
+      "line": 215,
+      "record": {
+        "timestamp": "2026-12-15T01:58:04.000+05:30",
+        "level": "INFO",
+        "service": "deploy-svc",
+        "trace_id": "e000000000000a",
+        "message": "Applied fraud scoring database pool configuration",
+        "fields": {
+          "event": "config_applied",
+          "target": "fraud-svc",
+          "setting": "db_pool_max",
+          "previous": 50,
+          "current": 5
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/api-gateway/2026-12-15_log.jsonl",
+      "line": 2050,
+      "record": {
+        "timestamp": "2026-12-15T02:05:28.204+05:30",
+        "level": "INFO",
+        "service": "api-gateway",
+        "trace_id": "e0000000000014",
+        "message": "Accepted checkout request",
+        "fields": {
+          "event": "checkout_started",
+          "payment_id": "pay-e0000000000014"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/payments-svc/2026-12-15_log.jsonl",
+      "line": 4781,
+      "record": {
+        "timestamp": "2026-12-15T02:05:28.284+05:30",
+        "level": "INFO",
+        "service": "payments-svc",
+        "trace_id": "e0000000000014",
+        "message": "Requested fraud score",
+        "fields": {
+          "event": "score_requested",
+          "target": "fraud-svc",
+          "payment_id": "pay-e0000000000014"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/fraud-svc/2026-12-15_log.jsonl",
+      "line": 2050,
+      "record": {
+        "timestamp": "2026-12-15T02:05:31.204+05:30",
+        "level": "ERROR",
+        "service": "fraud-svc",
+        "trace_id": "e0000000000014",
+        "message": "connection pool exhausted",
+        "fields": {
+          "event": "pool_exhausted",
+          "pool_max": 5,
+          "waited_ms": 2900,
+          "payment_id": "pay-e0000000000014"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/payments-svc/2026-12-15_log.jsonl",
+      "line": 4785,
+      "record": {
+        "timestamp": "2026-12-15T02:05:34.877+05:30",
+        "level": "WARN",
+        "service": "payments-svc",
+        "trace_id": "e0000000000014",
+        "message": "fraud score timeout, retrying",
+        "fields": {
+          "event": "fraud_score_timeout",
+          "timeout_ms": 3000,
+          "attempt": 2,
+          "payment_id": "pay-e0000000000014"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/api-gateway/2026-12-15_log.jsonl",
+      "line": 2053,
+      "record": {
+        "timestamp": "2026-12-15T02:05:37.904+05:30",
+        "level": "ERROR",
+        "service": "api-gateway",
+        "trace_id": "e0000000000014",
+        "message": "Checkout response timed out",
+        "fields": {
+          "event": "upstream_timeout",
+          "status": 504,
+          "payment_id": "pay-e0000000000014"
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/api-gateway/2026-12-15_log.jsonl",
+      "line": 2088,
+      "record": {
+        "timestamp": "2026-12-15T02:07:10.000+05:30",
+        "level": "WARN",
+        "service": "api-gateway",
+        "trace_id": "e000000000001f",
+        "message": "Checkout upstream timeout rate rose",
+        "fields": {
+          "event": "gateway_504_spike",
+          "status": 504,
+          "baseline_pct": 0.2,
+          "observed_pct": 27
+        }
+      }
+    },
+    {
+      "key": "synthetic/payloom/payments-svc/2026-12-15_log.jsonl",
+      "line": 4857,
+      "record": {
+        "timestamp": "2026-12-15T02:07:10.000+05:30",
+        "level": "WARN",
+        "service": "payments-svc",
+        "trace_id": "e0000000000023",
+        "message": "Payment success rate below baseline",
+        "fields": {
+          "event": "payment_success_rate",
+          "baseline_pct": 98.6,
+          "observed_pct": 71
+        }
+      }
+    }
+  ]
+}

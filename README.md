@@ -4,6 +4,10 @@ PayLoom generates logs for a payment platform with eight services. Each dataset 
 
 The generator can generate a local corpus, stream events for a local consumer, look up a trace, or publish redacted daily partitions directly to a private OCI Object Storage bucket.
 
+## Open the local incident room
+
+Enter INC-001, choose a local chat model, ask about the 2 a.m. payment failures and inspect the source lines in the resulting timeline. The workspace runs on loopback and keeps each browser’s session history on this machine. [Run and review the chat](UI/README.md)
+
 ## Try a payment trace
 
 Use Python 3.10 or newer. From the repository root:

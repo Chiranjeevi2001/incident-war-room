@@ -22,3 +22,7 @@ var/
 *.sqlite3*
 *.log
 !syntheticDataGenerator/examples/traces/*/*.log
+
+UI/node_modules/
+
+UI/dist/
