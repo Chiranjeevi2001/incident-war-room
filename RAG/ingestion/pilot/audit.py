@@ -18,7 +18,7 @@ def _same_json(source, stored):
     return type(source) is type(stored) and source == stored
 
 
-def verify(conn, dataset_id, sources, events, chunks, start, end):
+def verify(conn, dataset_id, sources, events, chunks, start, end, windows=None):
     """Read back source metadata, exact event citations and ordered chunk memberships."""
     lower, upper = utc(start), utc(end)
     if not lower < upper:
@@ -39,6 +39,8 @@ def verify(conn, dataset_id, sources, events, chunks, start, end):
     check(len(expected_chunks) == len(chunks), "input chunk slots are unique")
 
     with conn.cursor() as cur:
+        cur.arraysize = 512
+        cur.prefetchrows = 512
         def fetch(sql):
             cur.execute(sql, {"dataset_id": dataset_id})
             return cur.fetchall()
@@ -64,6 +66,8 @@ def verify(conn, dataset_id, sources, events, chunks, start, end):
             check(record is not None, "original source citation")
             check(_same_json(record, stored_record), "original source record")
             check(lower <= timestamp < upper and utc(record["timestamp"]) == timestamp, "event time and scope")
+            if windows is not None:
+                check(any(utc(left) <= timestamp < utc(right) for left, right in windows), "event is inside an imported slice")
             check((service, trace, level) == (record["service"], record["trace_id"], record["level"]),
                   "event service, trace and severity")
             event_by_id[eid] = ref

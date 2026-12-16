@@ -1,10 +1,10 @@
 # V1 investigation HTTP contract
 
-**Proposed; not currently implemented.** Base path `/api/v1`. Examples use illustrative IDs, not IDs returned by the current pilot. Times are ISO 8601 with an explicit offset. Backend storage and comparisons use UTC; windows are `[start, end)`.
+Base path `/api/v1`. Examples use illustrative IDs, not IDs returned by the current pilot. Times are ISO 8601 with an explicit offset. Backend storage and comparisons use UTC; windows are `[start, end)`.
 
 ## Common rules
 
-- HTTPS, JSON, `Content-Type: application/json`. All operations require an authenticated principal. The backend derives authorized datasets, services, environments and roles from trusted server-side policy, never from the request or LLM.
+- JSON, `Content-Type: application/json`. The current controlled demo has no authentication and uses a configured demo principal. The backend derives allowed datasets, services, environments and roles from trusted server-side policy, never from the request or LLM. Do not expose it to an untrusted network until authentication is added.
 - `investigation_id` is a server-generated opaque ID. `dataset_id` identifies one immutable READY evidence snapshot; IDs for chunks/events are meaningful only together with that dataset. Avoid exposing bucket internals to callers without permission.
 - Searches and follow-ups are constrained by the same authorization and trusted server-side limits. The proposed maximum window is 360 minutes; choose a smaller policy when needed. Aware timestamps, `start < end`, and window duration are mandatory. Server policy cannot be enlarged by user input.
 - Mutating requests require a client-generated `Idempotency-Key` scoped by authenticated principal and endpoint. Reuse with the same canonical request returns the original outcome; reuse with a different body returns `409`. Retention period and storage implementation are deployment decisions.
@@ -16,7 +16,8 @@
 ```text
 queued -> investigating -> awaiting_clarification -> investigating
                         -> awaiting_remediation_review -> investigating | awaiting_report_review
-                        -> awaiting_solution -> awaiting_report_review
+                        -> awaiting_solution -> awaiting_runbook_approval | awaiting_report_review
+                        -> awaiting_runbook_approval -> awaiting_report_review
                         -> awaiting_report_review -> completed
                         -> failed | cancelled
 ```
@@ -197,21 +198,17 @@ These proposed shapes apply wherever fields are populated; `null` means not yet 
 }
 ```
 
-`action` is `provide` or `skip`; `text` is required for `provide` and omitted for `skip`. `202` records the human-supplied proposal and proceeds toward a report. It does not attest correctness or execute an action. Creating a runbook draft is a separate explicit request.
+`action` is `provide` or `skip`; `text` is required for `provide` and omitted for `skip`. `202` records the human-supplied proposal and proceeds to `awaiting_runbook_approval`. The approval prompt includes the exact proposed procedure. It does not attest correctness or execute an action.
 
-## 6. Create and review a draft runbook
+## 6. Approve publication of a runbook
 
-`POST /investigations/{investigation_id}/runbook-drafts` — `Idempotency-Key`, authorized engineer, only after an eligible human-supplied solution. Return `201 Created` and a draft resource; no catalog publication.
-
-```json
-{"expected_revision": 11, "solution_id": "solution-example-001"}
-```
+`POST /investigations/{investigation_id}/runbook-publications` — `Idempotency-Key`, only when `status=awaiting_runbook_approval`. Include the current `expected_revision` and `decision` (`approve` or `reject`).
 
 ```json
-{"draft_id":"draft-example-001","investigation_id":"inv-example-001","status":"pending_owner_review","revision":1}
+{"expected_revision": 11, "decision": "approve"}
 ```
 
-`POST /runbook-drafts/{draft_id}/reviews` — separate authorized runbook owner; body: `expected_revision`, `decision` (`approve_publication`, `changes_requested`, `reject`) and optional `comment`. Return `200` with new draft status. Approval validates version, content and applicability before **publishing to a versioned approved catalog**. No catalog-write implementation or owner workflow exists today; treat this as an optional V1 contract. Owner review is asynchronous and must not block the incident report.
+Approval appends the exact supplied procedure to `syntheticDataGenerator/data/runbooks.json`, keyed by a deterministic runbook ID so a resumed checkpoint cannot append duplicates. The entry records the configured principal and UTC approval time, status `approved`, and risk `unassessed`. Rejection leaves the catalog unchanged. The investigation then continues to report review. The demo principal is not proof of user identity; authenticated attribution is deferred to the auth integration.
 
 ## 7. Report generation and review
 
@@ -248,6 +245,8 @@ These proposed shapes apply wherever fields are populated; `null` means not yet 
 ```
 
 `decision` is `approve`, `edit_and_approve`, or `reject`; `edited_text` is required only for `edit_and_approve`. Recheck citations and flag unsupported edits before accepting a revised report; do not silently treat edits as verified. `200` returns the finalized report status and new investigation revision. Approved reports are saved; external publication is out of scope.
+
+Graph integration note: `edit_and_approve` currently pauses for a second confirmation after checking the submitted (or existing) cited event IDs against the timeline and source store. It presents the edited text with an explicit warning that the claims have not been independently verified. The API/UI must expose this pause and accept confirm or cancel against the same report ID. A confirmed edit receives a new report ID; cancellation returns to report review. The HTTP endpoint and its status/revision semantics remain to be implemented.
 
 ## 8. Error envelope
 

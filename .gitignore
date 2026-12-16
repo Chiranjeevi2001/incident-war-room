@@ -26,3 +26,4 @@ var/
 UI/node_modules/
 
 UI/dist/
+evaluation/results/

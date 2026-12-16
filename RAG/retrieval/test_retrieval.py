@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from pydantic import ValidationError
 
@@ -140,6 +141,26 @@ def candidate(group, support, impact, level="strong", counter=None):
         supporting_event_ids=support, impact_event_ids=impact, counter_event_ids=counter or [])
 
 
+class OracleBatchTests(unittest.TestCase):
+    def test_large_event_id_lookup_is_batched_and_keeps_all_events_in_order(self):
+        store = OracleEvidenceStore(None)
+        template = fixture_events()[0]
+        ids = [f"{i:064d}" for i in range(644)]
+        calls = []
+
+        def read(_sql, binds):
+            calls.append(len(binds["ids"].encode("utf-8")))
+            return [template.model_copy(update={"event_id": item}) for item in reversed(json.loads(binds["ids"]))]
+
+        store.read = read
+        with patch(f"{OracleEvidenceStore.__module__}.event_from_row", side_effect=lambda row: row):
+            events = store.events("D", ids + ids[:1], [template.service], WINDOW)
+        self.assertGreater(len(calls), 1)
+        self.assertTrue(all(size <= 8000 for size in calls))
+        self.assertEqual({event.event_id for event in events}, set(ids))
+        self.assertEqual(events, sorted(events, key=event_order))
+
+
 class ScopeAndSourceTests(unittest.TestCase):
     def test_time_validation_and_policy(self):
         for start,end in [("2026-12-15T01:00:00", "2026-12-15T02:00:00"), (WINDOW.end, WINDOW.start), (WINDOW.start, WINDOW.start)]:
@@ -198,6 +219,15 @@ class ScopeAndSourceTests(unittest.TestCase):
         info=context().store.dataset("D")
         self.assertEqual(_coverage(info.model_copy(update={"coverage_verified":False}),["fraud-svc"],WINDOW).status,"unknown")
         self.assertEqual(_coverage(info.model_copy(update={"services":["fraud-svc"]}),["payments-svc"],WINDOW).status,"partial")
+
+    def test_disjoint_snapshot_never_claims_gaps_are_complete(self):
+        from .pipeline import _coverage
+        info = MemoryStore(fixture_events()).dataset("D")
+        segment = TimeWindow(start=START, end=START+timedelta(minutes=30))
+        info = info.model_copy(update={"coverage_windows":[segment]})
+        self.assertEqual(_coverage(info, ["fraud-svc"], segment).status, "complete_for_requested_scope")
+        gap = TimeWindow(start=START+timedelta(hours=1), end=START+timedelta(hours=2))
+        self.assertEqual(_coverage(info, ["fraud-svc"], gap).status, "partial")
 
 
 class GroupAndTimelineTests(unittest.TestCase):

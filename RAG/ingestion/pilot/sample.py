@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 import time
 
-from syntheticDataGenerator.payloom.events import Event, IST
+from syntheticDataGenerator.payloom.events import Event, IST, SERVICES as ALL_SERVICES
 from syntheticDataGenerator.payloom.json_logs import event_record
 
 
@@ -40,11 +40,11 @@ def validate_record(service, raw, day):
     return stamp, sanitized
 
 
-def read_object(storage, dest, item, day, start, end):
+def read_object(storage, dest, item, day, start, end, windows=None):
     """Read a frozen daily object and preserve the original one-based line references."""
     key = item["key"]
     service = key.rsplit("/", 2)[-2]
-    if service not in SERVICES or key != f"synthetic/payloom/{service}/{day.isoformat()}_log.jsonl":
+    if service not in ALL_SERVICES or key != f"synthetic/payloom/{service}/{day.isoformat()}_log.jsonl":
         raise ValueError("Unexpected service or daily object key")
     namespace, bucket = dest["namespace"], dest["bucket"]
     if not item["etag"]:
@@ -82,7 +82,7 @@ def read_object(storage, dest, item, day, start, end):
                 stamp, record = validate_record(service, raw, day)
             except (TypeError, ValueError, KeyError):
                 raise ValueError(f"Invalid record at {key}:L{line_no}") from None
-            if start <= stamp < end:
+            if any(left <= stamp < right for left, right in (windows or [(start, end)])):
                 selected.append({"key": key, "line": line_no, "record": record})
     if not selected:
         raise ValueError(f"No in-scope events at {key}")
@@ -143,20 +143,25 @@ def valid_vector(values):
     return values
 
 
-def embedding_config(tokenizer_path, start, end):
+def embedding_config(tokenizer_path, start, end, *, services=SERVICES, windows=None):
     checksum = hashlib.sha256(tokenizer_path.read_bytes()).hexdigest()
     if checksum != TOKENIZER_SHA256:
         raise ValueError("Tokenizer SHA-256 differs from the pinned benchmark tokenizer")
-    return {
+    config = {
         "model": MODEL, "dimensions": DIM, "embedding_region": REGION, "truncate": "NONE",
         "embedding_types": ["float"], "modes": ["SEARCH_DOCUMENT"],
         "source_start": start.isoformat(), "source_end": end.isoformat(),
         "version": "payloom-inc001-ingest-v1", "redactor": "payloom.event_record",
         "target_tokens": TARGET, "overlap": OVERLAP, "tokenizer_sha256": checksum,
         "tokenizer": "WordPiece benchmark estimate; full text sent to OCI with silent truncation disabled",
-        "services": list(SERVICES), "incident_id": "INC-001", "object_prefix": "synthetic/payloom",
+        "services": list(services), "incident_id": "INC-001", "object_prefix": "synthetic/payloom",
         "selection": "exact slice before chunking",
     }
+    if windows is not None:
+        config.update(version="payloom-multiwindow-ingest-v1", incident_id=None,
+                      coverage_windows=[{"start": left.isoformat(), "end": right.isoformat()} for left, right in windows],
+                      selection="exact disjoint slices before chunking")
+    return config
 
 
 def _embed_batch(client, request):

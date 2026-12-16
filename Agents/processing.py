@@ -1,0 +1,93 @@
+"""Graph adapter for the shared grouping, reranking and timeline components."""
+import asyncio
+
+from RAG.retrieval.models import Coverage, EvidenceGroup, EvidenceSelection, RetrievalRequest, TimeWindow
+from RAG.retrieval.pipeline import _events, _expand, build_groups, build_timeline
+from syntheticDataGenerator.payloom.json_logs import _redact_text
+
+from .models import Event, RankingBatch, TimelineBatch
+from .policy import validate_plan
+
+
+class SharedProcessing:
+    def __init__(self, evidence):
+        self.evidence = evidence
+
+    async def rank(self, question, chunks, plan, policy):
+        if not chunks:
+            return RankingBatch()
+        return await asyncio.to_thread(self._rank, question, chunks, plan, policy)
+
+    def _rank(self, question, chunks, plan, policy):
+        validate_plan(plan, policy)
+        dataset = chunks[0].dataset_id
+        if dataset not in policy.dataset_ids or any(c.dataset_id != dataset for c in chunks):
+            raise PermissionError("Chunks belong to an unauthorized dataset")
+        context = self.evidence._context(policy)
+        window = TimeWindow.model_validate(plan.window.model_dump())
+        ids = {event_id for chunk in chunks for event_id in chunk.event_ids}
+        seeds = context.store.events(dataset, list(ids), plan.services, window)
+        seeds = _events(context, dataset, seeds, plan.services, window)
+        if {event.event_id for event in seeds} != ids:
+            raise ValueError("Chunk contains unresolved evidence")
+        events = _expand(context, dataset, seeds, window)
+        groups = build_groups(events, context.service_map)
+        safe_question = _redact_text(question)
+        ranks = context.ai.rerank(safe_question, groups, min(30, len(groups))) if groups else []
+        scores = {}
+        shortlist = []
+        seen = set()
+        for index, score in ranks:
+            if type(index) is not int or index in seen or not 0 <= index < len(groups) or not 0 <= score <= 1:
+                raise ValueError("Invalid rerank result")
+            seen.add(index)
+            shortlist.append((score, groups[index]))
+            for event_id in groups[index].event_ids:
+                scores[event_id] = max(scores.get(event_id, 0), score)
+        if len(seen) != min(30, len(groups)):
+            raise ValueError("Incomplete rerank result")
+        # Reserve up to two slots for the strongest in-scope change events.
+        # Request-error groups otherwise dominate the general top-k and can
+        # hide the change that preceded them. This is evidence, not an RCA.
+        changes = [group for group in groups if group.kind == "change"]
+        change_shortlist = []
+        if changes:
+            change_ranks = context.ai.rerank(safe_question, changes, min(2, len(changes)))
+            change_seen = set()
+            for index, score in change_ranks:
+                if type(index) is not int or index in change_seen or not 0 <= index < len(changes) or not 0 <= score <= 1:
+                    raise ValueError("Invalid change rerank result")
+                change_seen.add(index)
+                change_shortlist.append((score, changes[index]))
+                for event_id in changes[index].event_ids:
+                    scores[event_id] = max(scores.get(event_id, 0), score)
+            if len(change_seen) != min(2, len(changes)):
+                raise ValueError("Incomplete change rerank result")
+        ranked = [chunk.model_copy(update={"rerank_score": max((scores.get(i, 0) for i in chunk.event_ids), default=0)}) for chunk in chunks]
+        shortlist.sort(key=lambda entry: (-entry[0], entry[1].group_id))
+        change_ids = {group.group_id for _, group in change_shortlist}
+        selected_entries = [entry for entry in shortlist if entry[1].group_id not in change_ids][:12-len(change_shortlist)] + change_shortlist
+        selected = [group.model_copy(update={"rerank_score": score}).model_dump(mode="json")
+                    for score, group in selected_entries]
+        return RankingBatch(chunks=sorted(ranked, key=lambda c: (-c.rerank_score, c.chunk_id)), groups=selected,
+                            truncated=len(groups) > len(seen), selection_truncated=len(shortlist) > 12)
+
+    async def timeline(self, dataset, chunks, groups, plan, policy):
+        return await asyncio.to_thread(self._timeline, dataset, chunks, groups, plan, policy)
+
+    def _timeline(self, dataset, chunks, groups, plan, policy):
+        validate_plan(plan, policy)
+        if dataset not in policy.dataset_ids or any(c.dataset_id != dataset for c in chunks):
+            raise PermissionError("Chunks belong to an unauthorized dataset")
+        context = self.evidence._context(policy)
+        window = TimeWindow.model_validate(plan.window.model_dump())
+        selected_groups = [EvidenceGroup.model_validate(group) for group in groups]
+        if chunks and any(c.event_ids for c in chunks) and not selected_groups:
+            raise ValueError("Reranking did not select any evidence groups")
+        # Preserve the reranker's actual group selection. build_timeline
+        # re-resolves each source ID and authorizes every trace sibling.
+        request = RetrievalRequest(dataset_id=dataset, question="Incident investigation", search_query=plan.search_query,
+                                   affected_services=plan.services, services=plan.services, window=window)
+        selection = EvidenceSelection(request=request, groups=selected_groups, coverage=Coverage(status="unknown"))
+        result = build_timeline(context, selection)
+        return TimelineBatch(events=[Event(**event.model_dump(), original_timestamp=event.timestamp) for event in result.events])

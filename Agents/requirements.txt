@@ -1,0 +1,8 @@
+langgraph
+langgraph-oracledb
+pydantic>=2
+oci>=2.194.0
+oracledb
+python-dotenv>=1.0
+fastapi>=0.115
+uvicorn[standard]>=0.30

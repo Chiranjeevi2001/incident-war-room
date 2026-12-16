@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, contextmanager
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 import fcntl
 import hashlib
 import json
@@ -13,23 +12,22 @@ import os
 from pathlib import Path
 import re
 import secrets
-import sqlite3
 from time import monotonic
 from typing import Annotated
-from uuid import uuid4
 
-from fastapi import Cookie, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Cookie, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from Application.investigation_evidence import evidence_source
+from API.session_history import Chats, ROOM
+from Application.investigation_evidence import CITATION, TRACE_ID, FIXTURE, RoomEvidence, evidence_source
+from Integrations import fixture_gemini
 from Integrations import chat_models
 from syntheticDataGenerator.payloom.json_logs import _redact_text
 
-ROOM = "INC-001"
 ROOT = Path(__file__).resolve().parents[1]
 COOKIE = "payloom_local_owner"
 logger = logging.getLogger(__name__)
@@ -39,8 +37,17 @@ SENSITIVE_QUESTION = re.compile(
 )
 
 
-def now():
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+# A direct trace ID or turn-local citation always takes precedence over session focus.
+IMPLICIT_TRACE = re.compile(
+    r"\b(?:this|that|same|previous|last) trace(?:[ _-]id)?"
+    r"(?=\s*(?:$|[?.,!]|(?:again|please|across|through|for|in)\b))", re.I,
+)
+
+
+class TraceFocus(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    turn_id: str = Field(min_length=1, max_length=128)
+    event_id: str = Field(min_length=1, max_length=128)
 
 
 class Question(BaseModel):
@@ -53,95 +60,7 @@ def owner_key(token):
     return hashlib.sha256((token or "").encode()).hexdigest()
 
 
-class Chats:
-    def __init__(self, folder):
-        self.path = Path(folder) / "sessions.sqlite3"
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    @contextmanager
-    def db(self):
-        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys=ON")
-            yield db
-
-    def initialize(self):
-        with self.db() as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS sessions(
-                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, dataset TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS turns(
-                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
-                    request_key TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL,
-                    payload TEXT NOT NULL, UNIQUE(session_id,request_key));
-            """)
-            for row in db.execute("SELECT id,payload FROM turns WHERE state IN ('queued','running')").fetchall():
-                item = json.loads(row["payload"])
-                item.update(status="failed", error="The local server restarted. Submit again to retry.")
-                db.execute("UPDATE turns SET state='failed',payload=? WHERE id=?", (json.dumps(item),row["id"]))
-
-    def create(self, owner, dataset):
-        sid = str(uuid4())
-        with self.db() as db:
-            db.execute("INSERT INTO sessions VALUES (?,?,?)", (sid, owner, dataset))
-        return {"id": sid, "room_id": ROOM}
-
-    @staticmethod
-    def authorize(db, sid, owner, dataset):
-        if not db.execute("SELECT 1 FROM sessions WHERE id=? AND owner=? AND dataset=?",
-                          (sid, owner, dataset)).fetchone():
-            raise HTTPException(404, "Session unavailable.")
-
-    def session(self, sid, owner, dataset):
-        with self.db() as db:
-            self.authorize(db, sid, owner, dataset)
-            rows = db.execute("SELECT payload FROM turns WHERE session_id=? ORDER BY rowid", (sid,))
-            return {"id":sid,"room_id":ROOM,"turns":[json.loads(r[0]) for r in rows]}
-
-    def start(self, sid, owner, dataset, key, question, model, offered):
-        fingerprint = hashlib.sha256(json.dumps([question,model]).encode()).hexdigest()
-        with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            self.authorize(db, sid, owner, dataset)
-            old = db.execute("SELECT fingerprint,payload FROM turns WHERE session_id=? AND request_key=?",
-                             (sid,key)).fetchone()
-            if old:
-                if old["fingerprint"] != fingerprint:
-                    raise HTTPException(409, "That submission key already belongs to another question.")
-                return json.loads(old["payload"]), False
-            if model not in offered:
-                raise HTTPException(422, "Choose an available model profile.")
-            if db.execute("SELECT 1 FROM turns WHERE session_id=? AND state IN ('queued','running')",(sid,)).fetchone():
-                raise HTTPException(409, "The current question is still running.")
-            turn = dict(id=str(uuid4()), question=question, requested_model=model, status="queued", model_label=None,
-                        created_at=now(), activity=[], answer="", timeline=[], model_ms=None, elapsed_ms=None, error=None)
-            db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?)",
-                       (turn["id"],sid,key,fingerprint,"queued",json.dumps(turn)))
-            return turn, True
-
-    def previous_evidence(self, tid):
-        with self.db() as db:
-            row = db.execute("""
-                SELECT prior.payload FROM turns current JOIN turns prior
-                  ON prior.session_id = current.session_id AND prior.rowid < current.rowid
-                WHERE current.id = ? AND prior.state = 'completed'
-                ORDER BY prior.rowid DESC LIMIT 1
-            """, (tid,)).fetchone()
-        return json.loads(row[0])["timeline"] if row else []
-
-    def update(self, tid, *, step=None, **values):
-        with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT payload FROM turns WHERE id=?", (tid,)).fetchone()
-            turn = json.loads(row[0])
-            if step:
-                turn["activity"].append(dict(name=step[0], detail=step[1], at=now()))
-            turn.update(values)
-            db.execute("UPDATE turns SET state=?, payload=? WHERE id=?",(turn["status"],json.dumps(turn),tid))
-
-
-def investigate(chats, evidence, tid, question, model, started, team=None):
+def investigate(chats, evidence, tid, question, model, started, team=None, fixture_model=None):
     last_step = None
 
     def emit(name, detail):
@@ -151,9 +70,13 @@ def investigate(chats, evidence, tid, question, model, started, team=None):
 
     chats.update(tid, status="running")
     try:
-        prior = chats.previous_evidence(tid)
+        implicit_trace = bool(IMPLICIT_TRACE.search(question) and not (TRACE_ID.search(question) or CITATION.search(question)))
+        prior = chats.previous_evidence(tid, use_focus=implicit_trace)
+        assessment = {}
         if team is not None:
             result = team.assess(question, emit, prior_events=prior)
+            assessment = {field:result[field] for field in ("hypotheses","unknowns","coverage","timings")
+                          if field in result}
             events = result["timeline"]
             answer, label, model_ms = result["answer"], result["model_label"], result["model_ms"]
         else:
@@ -161,7 +84,10 @@ def investigate(chats, evidence, tid, question, model, started, team=None):
             if events:
                 chats.update(tid, timeline=events)
                 emit("Answer composer", "Preparing a cited answer from the resolved records.")
-                answer, label, model_ms = chat_models.generate(model, question, events)
+                if model == fixture_gemini.PROFILE and fixture_model is not None:
+                    answer, label, model_ms = fixture_model.generate(question, events)
+                else:
+                    answer, label, model_ms = chat_models.generate(model, question, events)
             else:
                 answer = (last_step[1] if last_step and last_step[0] == "Incident Commander"
                           else "There is insufficient evidence for that question in the INC-001 payment window.")
@@ -173,16 +99,22 @@ def investigate(chats, evidence, tid, question, model, started, team=None):
         if events:
             emit("Citation check", f"Checked {len(citations)} answer references against this timeline.")
         chats.update(tid, status="completed", answer=answer, timeline=events, model_label=label, model_ms=model_ms,
-                     elapsed_ms=round((monotonic()-started)*1000))
+                     elapsed_ms=round((monotonic()-started)*1000), **assessment)
     except Exception as exc:
         logger.warning("Investigation %s stopped (%s)", tid, type(exc).__name__)
         error = str(exc) if isinstance(exc, chat_models.ChatUnavailable) else "Could not complete the investigation."
         chats.update(tid, status="failed", error=error, elapsed_ms=round((monotonic()-started)*1000))
 
 
-def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None):
+def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None, gemini_fixture=False):
     folder = Path(data_dir or os.environ.get("PAYLOOM_CHAT_DATA", ROOT/".local"/"inc001-chat"))
     chats = Chats(folder)
+    fixture_model = None
+    if gemini_fixture:
+        if team is not None or evidence is not None or os.environ.get("PAYLOOM_TEAM_DATASET_ID") or os.environ.get("PAYLOOM_ROOM_SNAPSHOT"):
+            raise ValueError("Gemini fixture mode requires the checked-in synthetic excerpt.")
+        evidence = RoomEvidence(json.loads(FIXTURE.read_text()), excerpt=True)
+        fixture_model = fixture_gemini.FixtureGemini()
     if team is None and evidence is None and os.environ.get("PAYLOOM_TEAM_DATASET_ID"):
         from Application.team_retrieval import TeamRetrieval
         team = TeamRetrieval.from_settings(os.environ)
@@ -194,6 +126,9 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None):
                   "available": team is not None, "detail": "Cohere retrieval and Gemini evidence assessment on the team dataset."}
         if team is not None:
             return [{"id":"auto", "label":"Auto", "available":True, "detail":"Team OCI retrieval and assessment."}, hosted]
+        if fixture_model is not None:
+            return [*chat_models.profiles(), {"id":fixture_gemini.PROFILE, "label":fixture_gemini.LABEL,
+                    "available":True, "detail":"The suggested question and redacted fixture observations go through OCI Ashburn to Google us-east4."}]
         hosted["detail"] = "Available when this server is connected to a READY Oracle dataset."
         return [*chat_models.profiles(), hosted]
 
@@ -212,6 +147,8 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None):
             finally:
                 if team is not None:
                     team.close()
+                if fixture_model is not None:
+                    fixture_model.client.base_client.session.close()
 
     app = FastAPI(title="PayLoom War Rooms", lifespan=lifetime, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1","localhost"])
@@ -254,6 +191,32 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None):
             response.set_cookie(COOKIE,token,httponly=True,samesite="strict",max_age=30*86400)
         return chats.create(owner_key(token), dataset)
 
+    @app.get("/api/v1/rooms/{room}/sessions")
+    def list_sessions(room: str, token: Annotated[str | None, Cookie(alias=COOKIE)] = None,
+                      offset: Annotated[int, Query(ge=0, le=2147483647)] = 0,
+                      limit: Annotated[int, Query(ge=1, le=100)] = 40):
+        if room != ROOM:
+            raise HTTPException(404, "Room unavailable.")
+        return chats.list_sessions(owner_key(token), dataset, offset, limit)
+
+    @app.get("/api/v1/sessions/{sid}/reports")
+    def reports(sid: str, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
+        return chats.report_versions(sid, owner_key(token), dataset)
+
+    @app.get("/api/v1/sessions/{sid}/reports/{version}")
+    def report(sid: str, version: int, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
+        if not 1 <= version <= 9223372036854775807:
+            raise HTTPException(404, "Report version unavailable.")
+        return chats.report(sid, owner_key(token), dataset, version)
+
+    @app.put("/api/v1/sessions/{sid}/focus")
+    def set_focus(sid: str, body: TraceFocus, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
+        return chats.set_focus(sid,owner_key(token),dataset,body.turn_id,body.event_id)
+
+    @app.delete("/api/v1/sessions/{sid}/focus")
+    def clear_focus(sid: str, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
+        return chats.set_focus(sid,owner_key(token),dataset)
+
     @app.get("/api/v1/sessions/{sid}")
     def transcript(sid: str, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
         return chats.session(sid, owner_key(token), dataset)
@@ -268,7 +231,7 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None):
         offered = {p["id"] for p in offered_profiles() if p["available"]}
         turn, new = chats.start(sid,owner_key(token),dataset,key,question,body.model,offered)
         if new:
-            request.app.state.pool.submit(investigate,chats,evidence,turn["id"],question,body.model,started,team)
+            request.app.state.pool.submit(investigate,chats,evidence,turn["id"],question,body.model,started,team,fixture_model)
         return turn
 
     static = Path(ui_dir or ROOT/"UI"/"dist")
@@ -281,8 +244,10 @@ if __name__ == "__main__":
     import uvicorn
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--gemini-fixture", action="store_true", help="Enable Gemini for the suggested question on the checked-in synthetic excerpt")
     args = parser.parse_args()
-    if not (ROOT/"UI"/"dist"/"index.html").is_file():
+    ui_dir = Path(os.environ.get("PAYLOOM_UI_DIR", ROOT/"UI"/"dist"))
+    if not (ui_dir/"index.html").is_file():
         parser.exit(1,"Build the UI first with npm ci and npm run build inside UI/.\n")
     os.umask(0o077)
-    uvicorn.run(create_app(),host="127.0.0.1",port=args.port,access_log=False)
+    uvicorn.run(create_app(gemini_fixture=args.gemini_fixture, ui_dir=ui_dir),host="127.0.0.1",port=args.port,access_log=False)
