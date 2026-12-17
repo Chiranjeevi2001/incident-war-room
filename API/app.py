@@ -11,13 +11,16 @@ import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 import oracledb
+import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from langsmith.run_helpers import tracing_context
 from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
 from Agents.models import IncidentState, Plan, Window
@@ -25,7 +28,9 @@ from Agents.oci_agents import AgentOutputError
 from Agents.guardrails import GuardrailRejected, evidence_batches, reject_secret_exfiltration
 from Agents.ports import AccessPolicy
 from Agents.runtime import configured_investigator, pool_options
+from Agents.stage_timing import stage_timings, time_stage
 from RAG.retrieval.models import RetrievalError
+from .monitoring import Monitoring
 from .store import OracleStore, StoreError
 from . import proactive
 
@@ -209,23 +214,14 @@ async def lifespan(app: FastAPI):
     app.state.store, app.state.policy, app.state.tasks = store, policy, {}
     app.state.evidence_pool = evidence_pool
     lock_connection = None
-    worker = None
     try:
         lock_connection = store.acquire_worker_lock()
         async with configured_investigator(policy=policy, on_progress=lambda node, status, state: progress(app, state.incident_id, node, status, state)) as investigator:
             app.state.investigator = investigator
             app.state.worker_wake = asyncio.Event()
-            worker = asyncio.create_task(queue_worker(app))
-            async with proactive.oracle_consumer(app):
+            async with investigation_worker(app), proactive.oracle_consumer(app):
                 yield
     finally:
-        if worker:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
-        for task in app.state.tasks.values():
-            task.cancel()
-        if app.state.tasks:
-            await asyncio.gather(*app.state.tasks.values(), return_exceptions=True)
         if lock_connection:
             lock_connection.rollback()
             lock_connection.close()
@@ -267,6 +263,23 @@ async def worker_db_call(fn, *args, **kwargs):
         raise
 
 
+@asynccontextmanager
+async def investigation_worker(app, *, enable_monitoring=True):
+    monitoring = app.state.monitoring = Monitoring.from_env() if enable_monitoring else None
+    worker = asyncio.create_task(queue_worker(app))
+    try:
+        yield
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        active = list(app.state.tasks.values())
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        if monitoring:
+            await monitoring.close()
+
+
 async def queue_worker(app):
     """Run one investigation and one follow-up concurrently under the worker lock."""
     while True:
@@ -281,7 +294,8 @@ async def queue_worker(app):
                 lane = 'followup' if 'followup_explicit_time' in payload else 'investigation'
                 if lane in active_lanes:
                     continue
-                task = asyncio.create_task(run_record(app, row['id'], recovering=True))
+                with tracing_context(enabled=False):
+                    task = asyncio.create_task(run_record(app, row['id'], recovering=True))
                 task.payloom_lane = lane
                 app.state.tasks[row['id']] = task
                 active_lanes.add(lane)
@@ -397,21 +411,37 @@ async def run_record(app, investigation_id, recovering=False):
     if not row or row["status"] not in {"queued", "investigating"}:
         app.state.tasks.pop(investigation_id, None)
         return
+    monitoring = getattr(app.state, "monitoring", None)
+    timings = [] if monitoring else None
+    timing_token = stage_timings.set(timings)
+    started = datetime.now(timezone.utc)
+    outcome = None
+    kind = "investigation"
     try:
         if getattr(app.state, "proactive", None):
             app = await asyncio.to_thread(proactive.runtime_for, app, row["dataset_id"])
         pending = json.loads(row["pending"]) if isinstance(row.get("pending"), str) else row.get("pending")
+        if pending:
+            kind = "resume"
+        else:
+            request_payload = json.loads(row['request']) if isinstance(row['request'], str) else row['request']
+            if request_payload.get('citation_lookup_id'):
+                kind = "source"
+            elif 'followup_explicit_time' in request_payload:
+                kind = "followup"
         decision = None
         if recovering and pending and row["status"] == "investigating":
             decision, prior = await recovery_decision(app.state.investigator, row["thread_id"], pending)
             if decision == "advanced":
                 state = jsonable(prior.values)
                 state["current_action"] = await capture_action(app.state.investigator, row["thread_id"], prior)
-                await worker_db_call(st.finish_action, investigation_id, graph_status(prior), state)
+                outcome = graph_status(prior)
+                await worker_db_call(st.finish_action, investigation_id, outcome, state)
                 return
             if decision == "ambiguous":
                 await worker_db_call(st.set_status, investigation_id, "recovery_required", error_code="ACTION_OUTCOME_UNKNOWN")
                 await worker_db_call(st.append_event, investigation_id, "error", {"code":"ACTION_OUTCOME_UNKNOWN", "message":"Investigation requires recovery review"})
+                outcome = "recovery_required"
                 return
         await worker_db_call(st.set_status, investigation_id, "investigating")
         await worker_db_call(st.append_event, investigation_id, "status", {
@@ -421,11 +451,12 @@ async def run_record(app, investigation_id, recovering=False):
         # The callback is attached per application graph; it emits only allowlisted stage labels.
         if pending:
             result = await app.state.investigator.continue_checkpoint(row["thread_id"]) if decision == "continue" else await app.state.investigator.resume(row["thread_id"], pending["answer"])
-        elif (json.loads(row['request']) if isinstance(row['request'], str) else row['request']).get('citation_lookup_id'):
-            request_payload = json.loads(row['request']) if isinstance(row['request'], str) else row['request']
-            state = await resolve_citation_turn(app, row, request_payload)
+        elif kind == "source":
+            with time_stage("source"):
+                state = await resolve_citation_turn(app, row, request_payload)
             await worker_db_call(st.set_status, investigation_id, 'completed', state)
             await worker_db_call(st.append_event, investigation_id, 'status', {'status':'completed','message':'Source record resolved'})
+            outcome = "completed"
             return
         elif recovering and row["status"] == "investigating":
             prior = await app.state.investigator.graph.aget_state({"configurable":{"thread_id":row["thread_id"]}})
@@ -449,9 +480,12 @@ async def run_record(app, investigation_id, recovering=False):
             await worker_db_call(st.set_status, investigation_id, status, state)
         if not pending:
             await worker_db_call(st.append_event, investigation_id, "status", {"status":status, "message":status.replace("_", " ").capitalize()})
+        outcome = status
     except asyncio.CancelledError:
+        outcome = None
         raise
     except Exception as exc:
+        outcome = "failed"
         frames = traceback.extract_tb(exc.__traceback__)
         site = frames[-1] if frames else None
         logger.error("investigation execution failed id=%s type=%s function=%s line=%s", investigation_id,
@@ -464,6 +498,9 @@ async def run_record(app, investigation_id, recovering=False):
             await worker_db_call(st.set_status, investigation_id, "failed", error_code=safe_code)
         await worker_db_call(st.append_event, investigation_id, "error", {"code":safe_code, "message":"Investigation could not be completed"})
     finally:
+        stage_timings.reset(timing_token)
+        if monitoring and outcome in {"completed", "failed", "recovery_required", *INTERRUPT_STATUS.values()}:
+            monitoring.record(kind, "paused" if outcome.startswith("awaiting_") else outcome, started, timings)
         app.state.tasks.pop(investigation_id, None)
         if hasattr(app.state, 'worker_wake'):
             app.state.worker_wake.set()
@@ -523,6 +560,18 @@ async def request_id(request, call_next):
 @app.get("/health")
 async def health():
     return {"status":"ok"}
+
+
+@app.get("/api/v1/monitoring/recent")
+async def recent_monitoring(request: Request, hours: Literal["24", "168"] = "24"):
+    monitoring = getattr(request.app.state, "monitoring", None)
+    if monitoring is None:
+        return {"configured": False, "runs": []}
+    try:
+        return {"configured": True, "runs": await monitoring.recent(int(hours))}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("LangSmith monitoring query failed (%s)", type(exc).__name__)
+        raise HTTPException(503, detail={"code": "MONITORING_UNAVAILABLE", "message": "Could not load runs from LangSmith. Try again shortly."}) from None
 
 
 @app.get("/api/v1/investigation-config")

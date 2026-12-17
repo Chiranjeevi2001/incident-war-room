@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from hashlib import sha256
 import json
 import re
@@ -290,7 +291,8 @@ def _select_groups(lead, groups):
     return selected[:12]
 
 
-def retrieve_evidence(context: RetrievalContext, request: RetrievalRequest, prior_evidence: EvidenceSelection | None = None):
+def retrieve_evidence(context: RetrievalContext, request: RetrievalRequest, prior_evidence: EvidenceSelection | None = None,
+                      *, progress: Callable[[str, str], None] | None = None):
     request = RetrievalRequest.model_validate(request)
     # The returned selection can enter graph checkpoints. Sanitize its request
     # too, rather than protecting only the outgoing model calls.
@@ -312,14 +314,20 @@ def retrieve_evidence(context: RetrievalContext, request: RetrievalRequest, prio
     info = stage("scope", lambda: _guard(context, request.dataset_id, request.services, request.window))
     if not set(request.affected_services) <= context.allowed_services:
         raise RetrievalError("ACCESS_DENIED", "Affected services are unavailable")
+    if progress:
+        progress("Evidence Retriever", f"Searching logs from {len(request.services)} services in the approved window.")
     search = stage("search", lambda: _search(context, info, request.services, request.window, request.search_query, 15, timings))
     seeds = search.events
+    if progress:
+        progress("Log search", f"Found {len(seeds)} records in {len(search.chunks)} log windows (up to 15 per service).")
     events = stage("trace_expansion", lambda: _expand(context, request.dataset_id, seeds, request.window))
     scores = {}
     for chunk in search.chunks:
         for eid in chunk.event_ids:
             scores[eid] = max(scores.get(eid, 0), chunk.retrieval_score)
     groups = stage("grouping", lambda: build_groups(events, context.service_map, scores))
+    if progress and groups:
+        progress("Evidence grouping", f"Organized {len(events)} distinct records into {len(groups)} groups.")
     ranks = stage("reranking", lambda: context.ai.rerank(_redact_text(request.question), groups, min(30, len(groups)))) if groups else []
     shortlist, indices = [], set()
     for index, score in ranks:
@@ -329,6 +337,8 @@ def retrieve_evidence(context: RetrievalContext, request: RetrievalRequest, prio
         shortlist.append(groups[index].model_copy(update={"rerank_score": score}))
     if len(shortlist) != min(30, len(groups)):
         raise RetrievalError("INVALID_RERANK", "Reranker returned an incomplete shortlist")
+    if progress and shortlist:
+        progress("Reranking", f"Ranked {len(groups)} groups by relevance and kept {len(shortlist)} for review.")
     prior_groups = []
     if prior_evidence is not None:
         prior = EvidenceSelection.model_validate(prior_evidence)

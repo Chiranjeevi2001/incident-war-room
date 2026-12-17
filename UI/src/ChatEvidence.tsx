@@ -1,15 +1,17 @@
-import { useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import {
-  deriveIncident,
+  deriveIncident, requestStep, requestOutcome,
   type Source,
   type TraceGroup,
 } from "./incidentEvidence";
 import { Activity, Answer, running, type Turn } from "./InvestigationTurn";
+import { api } from "./sessionNavigation";
 import { Icon, Mark } from "./Visuals";
 
 import { RunbookReview, type Proposal, type Review, type ReviewProps } from "./RunbookReview";
 
 export type Result = Turn & {
+  customer_draft?: string;
   proposal?: Proposal;
   review?: Review;
   hypotheses?: {
@@ -37,13 +39,6 @@ const tones = {
   timeout: "var(--timeout,#be7157)",
   warn: "var(--warning,#b49255)",
 };
-const tone = (e: Source) =>
-  e.level === "ERROR"
-    ? tones.timeout
-    : e.level === "WARN"
-      ? tones.warn
-      : tones.payment;
-
 function Impact({ records, inspect }: { records: Source[]; inspect: Inspect }) {
   if (!records.length) return null;
   const times = [...new Set(records.map((e) => clock(e).slice(0, 5)))];
@@ -95,85 +90,88 @@ function Impact({ records, inspect }: { records: Source[]; inspect: Inspect }) {
   );
 }
 
-function Trace({
-  groups,
-  inspect,
-}: {
+function Trace({ groups, inspect, sid, tid }: {
   groups: TraceGroup[];
   inspect: Inspect;
+  sid: string;
+  tid: string;
 }) {
   const [index, setIndex] = useState(0);
-  const { traceId, events } = groups[index];
-  const start = Date.parse(events[0].timestamp);
-  const duration = Math.max(
-    1,
-    Date.parse(events[events.length - 1].timestamp) - start,
-  );
+  const group = groups[index];
+  const seed = group.events[0].event_id;
+  const path = `sessions/${sid}/turns/${tid}/trace?event_id=${encodeURIComponent(seed)}`;
   return (
-    <figure className="box">
-      <figcaption className="boxHead">
-        <b>Request trace</b>
+    <section className="journey" aria-label="Request journey">
+      <div className="boxHead">
+        <span><Icon name="branch" />Trace ID</span>
         {groups.length === 1 ? (
-          <code>{traceId}</code>
+          <code>{group.traceId}</code>
         ) : (
-          <select
-            aria-label="Trace ID"
-            className="traceChoice"
-            value={index}
-            onChange={(e) => setIndex(Number(e.target.value))}
-          >
-            {groups.map((group, i) => (
-              <option key={group.traceId} value={i}>
-                {group.traceId}
-              </option>
+          <select aria-label="Trace ID" className="traceChoice" value={index}
+            onChange={(e) => setIndex(Number(e.target.value))}>
+            {groups.map((g, i) => (
+              <option key={g.events[0].event_id} value={i}>{g.traceId}</option>
             ))}
           </select>
         )}
-      </figcaption>
-      <div className="axis">
-        <span>0 s</span>
-        <span>{duration / 1000} s</span>
+        {groups.length > 1 && <small>{index + 1} of {groups.length}</small>}
       </div>
-      {[...new Set(events.map((e) => e.service))].map((service) => {
-        const rows = events.filter((e) => e.service === service);
-        const last = rows[rows.length - 1];
-        const end = Date.parse(last.timestamp) - start;
-        const wait = last.fields.waited_ms;
-        const begin =
-          rows.length === 1 && typeof wait === "number"
-            ? Math.max(0, end - wait)
-            : Date.parse(rows[0].timestamp) - start;
-        return (
-          <button
-            className="spanBar"
-            key={service}
-            onClick={() => inspect(last)}
-          >
-            {service}
-            <span>
-              <i
-                style={
-                  {
-                    "--start": (begin / duration) * 100 + "%",
-                    "--value": ((end - begin) / duration) * 100 + "%",
-                    "--tone": tone(last),
-                    minWidth: 2,
-                  } as CSSProperties
-                }
-              />
-            </span>
-            <small>
-              {end === begin ? "event" : (end - begin) / 1000 + " s"}
-            </small>
-          </button>
-        );
-      })}
-      <p className="muted">
-        Bars span recorded events or a measured wait. A point marks a single
-        event.
-      </p>
-      <Rows rows={events} inspect={inspect} />
-    </figure>
+      <RequestSteps key={path} path={path} group={group} inspect={inspect} />
+    </section>
+  );
+}
+
+function RequestSteps({ path, group, inspect }: {
+  path: string;
+  group: TraceGroup;
+  inspect: Inspect;
+}) {
+  const [loaded, setLoaded] = useState<Source[] | null>();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const request = new AbortController();
+    api<{events: Source[]}>(path, {signal: request.signal}).then(({events}) => {
+      if (!request.signal.aborted) setLoaded(events.length ? events : null);
+    }).catch(() => {
+      if (!request.signal.aborted) setLoaded(null);
+    });
+    return () => request.abort();
+  }, [path, attempt]);
+
+  if (loaded === undefined) return <p role="status" className="muted">Loading request events…</p>;
+  const events = loaded ?? group.events;
+  const elapsed = Date.parse(events[events.length - 1].timestamp) - Date.parse(events[0].timestamp);
+  const services = new Set(events.map(e => e.service)).size;
+  return (
+    <>
+      {loaded ? <h3>{requestOutcome(events)}</h3> : (
+        <div role="status" className="journeyError">
+          Couldn’t load the full trace. Showing only events in this answer.
+          <button onClick={() => { setLoaded(undefined); setAttempt(attempt + 1); }}>Try again</button>
+        </div>
+      )}
+      <div className="journeyStats">
+        {events.length} {events.length === 1 ? "event" : "events"} · {services} {services === 1 ? "service" : "services"}
+        {events.length > 1 && ` · ${elapsed < 1000 ? elapsed + " ms" : elapsed / 1000 + " s"} from first to last event`} · IST
+      </div>
+      <ol className="eventScroll requestSteps" aria-label="Request events in time order" tabIndex={0}>
+        {events.map(e => (
+          <li key={e.event_id} data-level={e.level}>
+            <button className="requestStep" onClick={() => inspect(e)}>
+              <time className="mono" dateTime={e.timestamp}>
+                {clock(e)}.{String(new Date(e.timestamp).getMilliseconds()).padStart(3, "0")}
+              </time>
+              <span className="eventStatus" role="img" aria-label={e.level} title={e.level}>
+                <Icon name={e.level === "ERROR" ? "fail" : e.level === "WARN" ? "alert" : "info"} />
+              </span>
+              <span className="serviceName">{e.service}</span>
+              <span className="stepLabel">{requestStep(e)}</span>
+              <Icon name="open" />
+            </button>
+          </li>
+        ))}
+      </ol>
+    </>
   );
 }
 
@@ -187,7 +185,12 @@ function Rows({
   logs?: boolean;
 }) {
   return (
-    <div className={logs ? "logRows" : "box"}>
+    <div
+      className={logs ? "eventScroll logRows" : "eventScroll"}
+      role="region"
+      aria-label={logs ? "All log lines" : "Timeline events"}
+      tabIndex={0}
+    >
       {rows.map((e) => (
         <button
           key={e.event_id}
@@ -228,7 +231,7 @@ function Evidence({
   scope: () => void;
   retry?: () => void;
 }) {
-  const { groups, impact, trigger } = deriveIncident(turn.timeline);
+  const { groups, impact, trigger } = deriveIncident(turn.timeline, true);
   const metrics = impact.filter((e) =>
     [e.fields.observed_pct, e.fields.baseline_pct].every(
       (n) => typeof n === "number" && n >= 0 && n <= 100,
@@ -253,6 +256,7 @@ function Evidence({
     ? turn.timeline
     : triggerRows || (cited.length > 1 ? cited : turn.timeline);
   const lead = turn.hypotheses?.[0];
+  const [headline, ...detail] = lead?.summary.split(/(?<=[.!?])\s+/) ?? [];
   const serviceCount = new Set(turn.timeline.map((e) => e.service)).size;
   const showImpact = /impact|outage|success rate|affect|customers?/i.test(turn.question);
   const change = turn.timeline.find(
@@ -267,7 +271,7 @@ function Evidence({
       group.events.some(
         (e) =>
           e.fields.event === "payment_completed" ||
-          e.fields.event === "authorized",
+          e.fields.event === "write_committed",
       )
     )
       return 0;
@@ -282,9 +286,10 @@ function Evidence({
   }
   const prioritized = groups.slice().sort((a, b) => priority(b) - priority(a));
   const [copied, setCopied] = useState("");
+  const copyLabel = turn.customer_draft ? "Copy customer update" : "Copy answer";
   async function copy() {
     try {
-      await navigator.clipboard.writeText(turn.answer);
+      await navigator.clipboard.writeText(turn.customer_draft ?? turn.answer);
       setCopied("Copied");
     } catch {
       setCopied("Copy unavailable");
@@ -308,9 +313,9 @@ function Evidence({
         </small>
         <div className="spacer" />
         {turn.answer && (
-          <button aria-label="Copy answer" className="tiny" onClick={copy}>
+          <button aria-label={copyLabel} className="tiny" onClick={copy}>
             <Icon name="copy" />
-            {copied || "Copy answer"}
+            {copied || copyLabel}
           </button>
         )}
       </div>
@@ -346,7 +351,10 @@ function Evidence({
               {showImpact && metrics.length ? (
                 <p>{lead.summary}</p>
               ) : (
-                <h2>{lead.summary}</h2>
+                <>
+                  <h2>{headline}</h2>
+                  {detail.length > 0 && <p>{detail.join(" ")}</p>}
+                </>
               )}
               <details className="references">
                 <summary>
@@ -435,9 +443,6 @@ function Evidence({
                     : ""}{" "}
                   IST
                 </div>
-                {showImpact && !metrics.length && (
-                  <p className="muted">No measured rates in this answer.</p>
-                )}
               </div>
             </aside>
             <div className="evidenceBody">
@@ -476,12 +481,13 @@ function Evidence({
                   </button>
                 </div>
                 {pane === "timeline" && rows.length < turn.timeline.length && (
-                  <p className="muted">Showing {rows.length} key events. Open All logs for all {turn.timeline.length} retrieved lines in time order.</p>
+                  <p className="muted">Showing {rows.length} key events. Open All logs to see all {turn.timeline.length} lines in order.</p>
                 )}
                 {pane === "trace" ? (
-                  <Trace groups={prioritized} inspect={inspect} />
+                  <Trace groups={prioritized} inspect={inspect} sid={review.sid} tid={turn.id} />
                 ) : (
                   <Rows
+                    key={pane}
                     rows={pane === "logs" ? turn.timeline : rows}
                     logs={pane === "logs"}
                     inspect={inspect}

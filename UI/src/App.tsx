@@ -307,7 +307,9 @@ function App() {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 turn_id: c.turn.id,
-                event_id: c.event.event_id,
+                // An expanded trace may contain lines outside the original answer.
+                event_id: c.event.id ? c.event.event_id : c.turn.timeline.find(e => e.trace_id === c.event.trace_id &&
+                  e.dataset_id === c.event.dataset_id)?.event_id ?? c.event.event_id,
               }),
             }
           : { method: "DELETE" },

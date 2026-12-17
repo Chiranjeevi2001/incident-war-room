@@ -207,6 +207,22 @@ class Chats:
         row = db.execute("SELECT turn_id,event_id,trace_id FROM session_focus WHERE session_id=?",(sid,)).fetchone()
         return dict(row) if row else None
 
+    @staticmethod
+    def _trace_source(db, sid, dataset, turn_id, event_id):
+        row = db.execute("SELECT payload FROM turns WHERE id=? AND session_id=? AND state='completed'",
+                         (turn_id, sid)).fetchone()
+        turn = json.loads(row["payload"]) if row else {}
+        event = next((e for e in turn.get("timeline", []) if e.get("event_id") == event_id), None)
+        if (not event or event.get("dataset_id") != dataset.partition("/")[0]
+                or not isinstance(event.get("trace_id"), str) or not event["trace_id"]):
+            raise HTTPException(404, "That source trace is unavailable in this session.")
+        return event["trace_id"], turn
+
+    def trace_source(self, sid, owner, dataset, turn_id, event_id):
+        with self.db() as db:
+            self.authorize(db, sid, owner, dataset)
+            return self._trace_source(db, sid, dataset, turn_id, event_id)
+
     def set_focus(self, sid, owner, dataset, turn_id=None, event_id=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -214,14 +230,7 @@ class Chats:
             if turn_id is None:
                 db.execute("DELETE FROM session_focus WHERE session_id=?", (sid,))
                 return {"focus":None}
-            row = db.execute("SELECT payload FROM turns WHERE id=? AND session_id=? AND state='completed'",
-                             (turn_id,sid)).fetchone()
-            events = json.loads(row["payload"])["timeline"] if row else []
-            event = next((e for e in events if e.get("event_id")==event_id),None)
-            if (not event or event.get("dataset_id")!=dataset.partition("/")[0]
-                    or not isinstance(event.get("trace_id"),str) or not event["trace_id"]):
-                raise HTTPException(404, "That source trace is unavailable in this session.")
-            trace_id = event["trace_id"]
+            trace_id, _ = self._trace_source(db, sid, dataset, turn_id, event_id)
             db.execute("""INSERT INTO session_focus(session_id,turn_id,event_id,trace_id) VALUES (?,?,?,?)
                 ON CONFLICT(session_id) DO UPDATE SET turn_id=excluded.turn_id,event_id=excluded.event_id,
                 trace_id=excluded.trace_id""", (sid,turn_id,event_id,trace_id))

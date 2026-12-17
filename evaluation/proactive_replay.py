@@ -120,7 +120,8 @@ class ReplayStore(SQLiteStore):
         return self.datasets[dataset_id]
 
 
-def create_app(events, directory, scores=None, wait_for_ready=False, with_overlap=False, gemini_analyst=False):
+def create_app(events, directory, scores=None, wait_for_ready=False, with_overlap=False, gemini_analyst=False,
+               *, langsmith_monitoring=False):
     snapshots = read_snapshots(events)
     if gemini_analyst:
         from evaluation.proactive_gemini import verify_synthetic_snapshots
@@ -190,14 +191,13 @@ def create_app(events, directory, scores=None, wait_for_ready=False, with_overla
                 while True:
                     await dispatch_one(app, inbox)
                     await asyncio.sleep(0.2)
-            async with manual.router.lifespan_context(manual):
-                tasks = [asyncio.create_task(publish()), asyncio.create_task(graph_api.queue_worker(app))]
+            async with manual.router.lifespan_context(manual), graph_api.investigation_worker(app, enable_monitoring=langsmith_monitoring):
+                publisher = asyncio.create_task(publish())
                 try:
                     yield
                 finally:
-                    for task in [*tasks,*app.state.tasks.values()]:
-                        task.cancel()
-                    await asyncio.gather(*tasks,*list(app.state.tasks.values()),return_exceptions=True)
+                    publisher.cancel()
+                    await asyncio.gather(publisher, return_exceptions=True)
     app.router.lifespan_context = lifespan
     return app
 
@@ -213,10 +213,13 @@ def main():
                         help='Reingest the night spike in a second two-minute snapshot to demonstrate case reuse')
     parser.add_argument('--gemini-analyst', action='store_true',
                         help='Use OCI Gemini for Analyst on the two October seed-42 synthetic spike cases')
+    parser.add_argument('--langsmith-monitoring', action='store_true',
+                        help='Send stage timing and outcome metadata to the configured LangSmith project')
     args = parser.parse_args()
     os.umask(0o077)
     import uvicorn
-    app = create_app(args.events, args.directory, args.scores, args.wait_for_ready, args.with_overlap, args.gemini_analyst)
+    app = create_app(args.events, args.directory, args.scores, args.wait_for_ready, args.with_overlap, args.gemini_analyst,
+                     langsmith_monitoring=args.langsmith_monitoring)
     uvicorn.run(app,host='127.0.0.1',port=args.port,access_log=False)
 
 

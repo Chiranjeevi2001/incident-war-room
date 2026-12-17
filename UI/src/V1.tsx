@@ -5,6 +5,7 @@ import './prototype-live.css';
 import './workspaceNavigation.css';
 import { ProactiveSidebar } from './ProactiveSidebar';
 import { ProactiveGraphEntry, type GraphWorkspace } from './ProactiveGraphEntry';
+import Monitoring from './Monitoring';
 
 type Json = Record<string, any>;
 async function api(path: string, init?: RequestInit): Promise<any> {
@@ -32,6 +33,8 @@ const clock=(value:string)=>{const date=new Date(value);return Number.isNaN(date
 const labels:Record<string,string>={followup_consent:'Investigate further?',clarification:'More detail needed',remediation_review:'Review suggested runbook',runbook_gap:'No matching runbook found',runbook_publication:'Publish proposed runbook?',report_review:'Review the report',confirm_report_edit:'Confirm report edit'};
 const choices:Record<string,Array<[string,string]>>={followup_consent:[['yes','Yes'],['no','No']],clarification:[['submit','Submit']],remediation_review:[['approved','Approve'],['rejected','Reject'],['changes_requested','Request changes']],runbook_gap:[['provide','Submit solution'],['skip','Skip']],runbook_publication:[['approve','Approve'],['reject','Reject']],report_review:[['approve','Approve report'],['reject','Reject'],['edit_and_approve','Edit and approve']],confirm_report_edit:[['confirm','Confirm'],['cancel','Cancel']]};
 const starters=[['Why did payments fail around 2 a.m.?','wave'],['Show the impact of the outage on customers.','bars'],['Trace a failed checkout across services.','branch']];
+const investigationIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 function EvidenceView({events, cited, open, hasMore, loadMore}:{events:Json[];cited:string[];open:(id:string)=>void;hasMore:boolean;loadMore:()=>void}){
   const [tab,setTab]=useState('timeline'),[expanded,setExpanded]=useState(false),[traceKey,setTraceKey]=useState('');
   const ordered=[...events].sort((a,b)=>Date.parse(a.timestamp)-Date.parse(b.timestamp));
@@ -65,12 +68,17 @@ const sourceTab = entry.get('tab');
 const tabSuffix = sourceTab === 'chats' || sourceTab === 'review' || sourceTab === 'reports' ? '?tab=' + sourceTab : '';
 const inboxHome = './#/proactive';
 const inboxHref = inboxHome + (caseId && /^[a-zA-Z0-9_-]+$/.test(caseId) ? '/' + caseId : '') + tabSuffix;
+function initialInvestigationId() {
+  const linkedId = entry.get('investigation');
+  if (fromInbox) return linkedId && /^[a-zA-Z0-9_-]+$/.test(linkedId) ? linkedId : '';
+  if (linkedId && investigationIdPattern.test(linkedId)) return linkedId.toLowerCase();
+  const saved = localStorage.getItem('payloom.v1.selected');
+  return saved && /^[a-zA-Z0-9_-]+$/.test(saved) ? saved : '';
+}
+
 function App({workspace}: {workspace?: GraphWorkspace}){
   const [config,setConfig]=useState<Json>(),[items,setItems]=useState<Json[]>([]);
-  const [id,setId]=useState(()=>{
-    const selected = entry.get('investigation') ?? (fromInbox ? '' : localStorage.getItem('payloom.v1.selected')) ?? '';
-    return /^[a-zA-Z0-9_-]+$/.test(selected) ? selected : '';
-  });
+  const [id,setId]=useState(initialInvestigationId);
   const [record,setRecord]=useState<Json>(),[turns,setTurns]=useState<Json[]>([]),[evidence,setEvidence]=useState<Json[]>([]),[evidenceNext,setEvidenceNext]=useState<string|null>(null);
   const [question,setQuestion]=useState(''),[time,setTime]=useState(''),[service,setService]=useState('');
   const [response,setResponse]=useState(''),[confirmation,setConfirmation]=useState(''),[source,setSource]=useState<Json>();
@@ -122,20 +130,21 @@ function App({workspace}: {workspace?: GraphWorkspace}){
   }
   useEffect(()=>{api('investigation-config').then(setConfig).catch(e=>setError(e.message))},[]);
   useEffect(()=>{
+    const url = new URL(window.location.href);
+    if ((fromInbox && id) || investigationIdPattern.test(id)) url.searchParams.set('investigation', id);
+    else url.searchParams.delete('investigation');
+    if (url.href !== window.location.href) history.replaceState(history.state, '', url);
     let alive=true;sourceRequest.current?.abort();setDialog('');setRecord(undefined);setTurns([]);setEvidence([]);setSource(undefined);setReportTurnId('');
     setResponse('');setConfirmation('');
     let draft = '';
     try { if (workspace && id) draft=sessionStorage.getItem('payloom.proactive.draft.'+id) || ''; } catch {}
     setQuestion(draft);setPendingDecision('');setError('');
     refresh(id,true).catch(e=>{if(alive)setError(e.message)});
-    if (fromInbox || entry.has('investigation')) {
-      const address = new URL(location.href);
-      if (id) address.searchParams.set('investigation',id);
-      else address.searchParams.delete('investigation');
-      history.replaceState(null,'',address);
+    if (!fromInbox) {
+      if (id) localStorage.setItem('payloom.v1.selected',id);
+      else localStorage.removeItem('payloom.v1.selected');
     }
-    if(!id){localStorage.removeItem('payloom.v1.selected');return()=>{alive=false}};
-    if (!fromInbox) localStorage.setItem('payloom.v1.selected',id);
+    if(!id)return()=>{alive=false};
     const events=new EventSource('/api/v1/investigations/'+id+'/events');let timer:ReturnType<typeof setTimeout>,running=false,pending=false;
     const update=()=>{clearTimeout(timer);timer=setTimeout(async()=>{
       if(!alive)return;if(running){pending=true;return}running=true;
@@ -260,7 +269,7 @@ function App({workspace}: {workspace?: GraphWorkspace}){
       <div className="sectionLabel">Sessions</div><div id="threads" aria-label="Previous sessions">{items.length===0?<p className="muted rail-empty">Your chats will appear here.</p>:items.map(item=><div key={item.investigation_id} className={'thread'+(id===item.investigation_id?' active':'')}><button className="threadName" onClick={()=>{setId(item.investigation_id);setDrawer(false);setError('')}}><Icon name="wave"/><span>{item.question||'Investigation'}</span></button></div>)}</div>
       <button className="navAction saved" onClick={()=>setDialog('reports')}><Icon name="file"/>Incident reports</button><div className="railFoot"><span className="database"><Icon name="data"/></span><span><b>Payment logs</b><small>{config?.services?.length || 0} services · authorized dataset</small></span></div>
     </aside>}<button id="scrim" aria-label="Dismiss sidebar" onClick={()=>setDrawer(false)}/>
-    <div id="room"><header className="topbar nav"><button id="toggle" className="icon" onClick={toggle} aria-label="Open sidebar"><Icon name="panel"/></button><span className="roomIcon"><Icon name="wave"/></span><span id="title">{active?(turns[0]?.question||record?.question||items.find(x=>x.investigation_id===id)?.question||'Investigation'):'New chat'}</span><div className="spacer"/>{selectedReport&&<button className="plain" onClick={()=>setDialog('report')}><Icon name="file"/>Report</button>}<button className="icon themeToggle" onClick={()=>setTheme(theme==='dark'?'light':'dark')} aria-label={theme==='dark'?'Switch to light mode':'Switch to dark mode'}><Icon name={theme==='dark'?'sun':'moon'}/></button></header>
+    <div id="room"><header className="topbar nav"><button id="toggle" className="icon" onClick={toggle} aria-label="Open sidebar"><Icon name="panel"/></button><span className="roomIcon"><Icon name="wave"/></span><span id="title">{active?(turns[0]?.question||record?.question||items.find(x=>x.investigation_id===id)?.question||'Investigation'):'New chat'}</span><div className="spacer"/><button className="plain monitor-trigger" onClick={()=>setDialog('monitoring')} aria-label="Monitoring" title="Monitoring"><Icon name="bars"/><span>Monitoring</span></button>{selectedReport&&<button className="plain" onClick={()=>setDialog('report')}><Icon name="file"/>Report</button>}<button className="icon themeToggle" onClick={()=>setTheme(theme==='dark'?'light':'dark')} aria-label={theme==='dark'?'Switch to light mode':'Switch to dark mode'}><Icon name={theme==='dark'?'sun':'moon'}/></button></header>
       <main><section className="hero chatScene" aria-label="Incident investigation"><div id="scroll" ref={scroll}><div id="feed" role="log" aria-label="Conversation" aria-live="polite">
         {turns.map((turn,index)=>{const snap=turn.snapshot||{}, report=snap.report, hypotheses=snap.hypotheses||[], ids=report?.cited_event_ids||hypotheses.flatMap((h:Json)=>h.supporting_event_ids||[]), isLast=index===turns.length-1;
           return <article className="turn incidentTurn" id={"turn-" + turn.turn_id} key={turn.turn_id}><h3 className="user">{turn.question}</h3><div className="reply"><div className="lineTop"><Mark/><b>PayLoom</b><small>{nice(turn.status)}</small>{report?.text&&<button className="tiny copy-answer" onClick={()=>navigator.clipboard.writeText(report.text)}><Icon name="copy"/>Copy answer</button>}</div>
@@ -279,7 +288,8 @@ function App({workspace}: {workspace?: GraphWorkspace}){
         {error&&<div className="status-error" role="alert">{error}</div>}<form id="composer" onSubmit={e=>{e.preventDefault();ask()}}><textarea id="question" aria-label="Incident question" rows={1} maxLength={8000} value={question} onChange={e=>editQuestion(e.target.value)} placeholder={active?'Ask a follow-up…':'Ask about a service, error, or incident…'} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&!e.repeat){e.preventDefault();ask()}}}/><div className="composeFoot"><span className="context"><Icon name="data"/>{active?'Current investigation':'OCI investigation'}</span>{!active&&<details className="scope-settings"><summary>Time and service</summary><div><label>Incident time<input type="datetime-local" value={time} onChange={e=>setTime(e.target.value)}/></label><label>Service<select value={service} onChange={e=>setService(e.target.value)}><option value="">Choose automatically</option>{config?.services?.map((s:string)=><option key={s}>{s}</option>)}</select></label></div></details>}<button id="send" className="btn btn--primary" type="submit" aria-label="Send" title="Send message" disabled={busy||!question.trim()||(!id&&!config)||(!!id&&record?.status!=='completed')}><Icon name="send"/></button></div></form>
         <div id="suggestions">{starters.map(([text,icon])=><button className="starter" key={text} onClick={()=>{setQuestion(text);document.getElementById('question')?.focus()}}><Icon name={icon}/>{text}<Icon name="right"/></button>)}</div>
       </div></section></main></div>
-    <dialog id="sheet" ref={sheet} onClose={()=>setDialog('')}><div className="sheetHead"><h2 id="dialogTitle">{dialog==='source'?'Original source':dialog==='search'?'Search chats':dialog==='reports'?'Incident reports':'Investigation report'}</h2><button className="icon" onClick={()=>setDialog('')} aria-label={dialog==='source'?'Close source':'Close'}><Icon name="close"/></button></div><div className="sheetBody">
+    <dialog id="sheet" className={dialog==='monitoring'?'monitor-sheet':undefined} aria-labelledby="dialogTitle" ref={sheet} onClose={()=>setDialog('')}><div className="sheetHead"><h2 id="dialogTitle">{dialog==='monitoring'?'Monitoring':dialog==='source'?'Original source':dialog==='search'?'Search chats':dialog==='reports'?'Incident reports':'Investigation report'}</h2><button className="icon" onClick={()=>setDialog('')} aria-label={dialog==='source'?'Close source':'Close'}><Icon name="close"/></button></div><div className="sheetBody">
+      {dialog==='monitoring'&&<Monitoring/>}
       {dialog==='source'&&sourcePending&&<p role="status">Loading original record…</p>}{dialog==='source'&&sourceError&&<p role="alert">{sourceError}</p>}{dialog==='source'&&source&&<><h3>{source.message}</h3><dl className="fields">{[['Service',source.service],['Time',source.original_timestamp||source.timestamp],['Level',source.level],['Trace',source.trace_id],['Source',source.source_ref?.object_key],['Line',source.source_ref?.line_number],['Event ID',source.event_id]].filter(([,v])=>v!=null).map(([k,v])=><React.Fragment key={String(k)}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}</dl>{source.fields&&Object.keys(source.fields).length>0&&<details><summary>Record fields</summary><dl className="fields">{Object.entries(source.fields).map(([k,v])=><React.Fragment key={k}><dt>{nice(k)}</dt><dd>{typeof v==='object'?JSON.stringify(v):String(v)}</dd></React.Fragment>)}</dl></details>}</>}
       {dialog==='search'&&<><label htmlFor="chat-search">Find a conversation</label><input id="chat-search" value={search} onChange={e=>setSearch(e.target.value)} autoFocus/>{items.filter(item=>(item.question||'').toLowerCase().includes(search.toLowerCase())).map(item=><button className="entry" key={item.investigation_id} onClick={()=>{setId(item.investigation_id);setDialog('')}}><Icon name="wave"/><span><b>{item.question||'Investigation'}</b><small>{nice(item.status)}</small></span><Icon name="right"/></button>)}</>}
       {dialog==='reports'&&<>{items.filter(item=>item.report).map(item=><button className="entry" key={item.investigation_id} onClick={()=>{setId(item.investigation_id);setDialog('')}}><Icon name="file"/><span><b>{item.question||'Investigation'}</b><small>{nice(item.status)}</small></span><Icon name="right"/></button>)}{!items.some(item=>item.report)&&<p>No reports yet.</p>}</>}
