@@ -4,6 +4,10 @@ PayLoom generates logs for a payment platform with eight services. Each dataset 
 
 The generator can generate a local corpus, stream events for a local consumer, look up a trace, or publish redacted daily partitions directly to a private OCI Object Storage bucket.
 
+## Architecture
+
+The system overview shows where an engineer’s question and a new ingestion-triggered case enter the same investigation workflow. The remaining views cover LangGraph transitions, OCI model bindings, and the rules for opening or reusing a case. The five agent roles run as the graph reaches their nodes. [Open the diagram in Excalidraw](https://excalidraw.com/#json=vepM0jOqCuV7mROluq6d4,vz8jf15q_BKuGCqCigEG9w) · [Editable diagram source](docs/PayLoom.excalidraw)
+
 ## Open the local incident room
 
 Enter INC-001, choose a local chat model, ask about the 2 a.m. payment failures and inspect the source lines in the resulting timeline. The workspace runs on loopback and keeps each browser’s session history on this machine. [Run and review the chat](UI/README.md)
