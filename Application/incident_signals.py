@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from Application.investigation_evidence import CLOCK, IST
+from Application.investigation_evidence import CLOCK, IST, SIGN_IN
 from RAG.retrieval.models import TimeWindow
 
 CATALOG = {r["id"]: r for r in json.loads(
@@ -56,7 +56,7 @@ def plan_window(question, coverage, previous=None):
         end = start + timedelta(hours=6)
     elif previous and not dates and not named:
         return previous
-    elif re.search(r"\b(401s?|auth-svc|login|logins?|certificate)\b", q):
+    elif SIGN_IN.search(q):
         start, end = date.replace(hour=6), date.replace(hour=12)
     else:
         start, end = date.replace(hour=1, minute=45), date.replace(hour=2, minute=15)
@@ -125,12 +125,12 @@ def diagnose(events, question="", *, measure=None):
         groups[event.service, event.fields.get("event")].append(event)
     def rows(service, name):
         return groups[service, name]
-    if re.search(r"401|login|sign.in|auth-svc|certificate|merchant|morning", question, re.I):
+    if SIGN_IN.search(question) or re.search(r"merchant|morning", question, re.I):
         failures = sign_in_failures(events)
         if failures:
             cert, tls, denial = failures[0]
-            return ([cert, tls, denial], "An expired TLS certificate on auth-svc caused the gateway "
-                    "handshake to fail. Merchants received HTTP 401 responses.",
+            return ([cert, tls, denial], "Merchants could not sign in because the auth-svc certificate expired. "
+                    "The gateway could not connect securely and returned HTTP 401.",
                     propose("RB-09", cert.service, "Renew the expired certificate and verify merchant sign-in."))
     if measure == "ledger" or re.search(r"ledger|failover|db-proxy|afternoon", question, re.I):
         for failover in rows("db-proxy", "primary_failover"):
@@ -149,8 +149,10 @@ def diagnose(events, question="", *, measure=None):
                 evidence = [failover, rejects[failed[0].trace_id], *failed]
                 if restored:
                     evidence.append(restored)
-                return (evidence, f"During the db-proxy failover, ledger writes for {count} distinct payments "
-                        "exhausted their retries. Reconcile payment IDs before concluding entries were permanently lost.",
+                summary = f"The ledger could not record {count} distinct payments during the database failover, even after retries."
+                if not measure:
+                    summary += " The logs do not show whether those payments were recorded later."
+                return (evidence, summary,
                         propose("RB-15", "ledger-svc", "Confirm the primary is healthy and reconcile payment IDs to avoid duplicate writes."))
     if measure == "latency" or re.search(r"checkout|slow|latency|traffic|thread|sale|evening", question, re.I):
         for traffic in rows("api-gateway", "sale_traffic"):
@@ -163,6 +165,7 @@ def diagnose(events, question="", *, measure=None):
                 for latency in rows("payments-svc", "latency_p95"):
                     if latency.when >= pool.when and latency.fields.get("p95_ms"):
                         return ([traffic, pool, latency], f"Checkout traffic reached {observed / base:g}x baseline. "
-                                f"The payments-svc thread pool saturated and p95 latency rose to {latency.fields['p95_ms']/1000:g} seconds.",
+                                f"All {pool.fields['workers_max']} payment workers were busy (thread pool saturation). "
+                                f"The slowest 5% of checkouts took about {latency.fields['p95_ms']/1000:g} seconds or longer.",
                                 propose("RB-12", pool.service, "Increase capacity and verify queue depth and checkout latency."))
     return None

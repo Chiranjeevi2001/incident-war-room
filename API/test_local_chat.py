@@ -144,6 +144,19 @@ class LocalChatTests(unittest.TestCase):
             followup = ask(first_room, "q2", "Show E4")
             self.assertEqual([r["event_id"] for r in followup["timeline"]],
                              [first["timeline"][3]["event_id"]])
+            path = f"/turns/{followup['id']}/trace"
+            seed = followup["timeline"][0]
+            params = {"event_id": seed["event_id"]}
+            trace = self.client.get(first_room + path, params=params).json()["events"]
+            self.assertGreater(len(trace), 1)
+            self.assertEqual({e["trace_id"] for e in trace}, {seed["trace_id"]})
+            self.assertEqual([e["id"] for e in trace if e["id"]], [seed["id"]])
+            self.assertEqual(self.client.get(first_room).json()["turns"][-1], followup)
+            self.assertEqual(self.client.get(other_room + path, params=params).status_code, 404)
+            self.assertEqual(self.client.get(first_room + path, params={"event_id": "missing"}).status_code, 404)
+            other = TestClient(self.client.app, base_url="http://127.0.0.1")
+            self.addCleanup(other.close)
+            self.assertEqual(other.get(first_room + path, params=params).status_code, 404)
             self.assertEqual(ask(other_room, "q1", "Show E4")["timeline"], [])
 
     def test_team_profile_uses_existing_assessment_without_second_chat(self):
@@ -158,7 +171,7 @@ class LocalChatTests(unittest.TestCase):
              TestClient(create_app(data_dir=folder, team=team), base_url="http://127.0.0.1") as client, \
              patch("Integrations.chat_models.generate") as local_model:
             profiles = client.get("/api/v1/model-profiles").json()["profiles"]
-            self.assertEqual({p["id"] for p in profiles if p["available"]}, {"auto","team-gemini"})
+            self.assertEqual({p["id"] for p in profiles if p["available"]}, {"auto", "team-gemini", "team-flash-lite", "team-grok"})
             sid = client.post("/api/v1/rooms/INC-001/sessions").json()["id"]
             url = f"/api/v1/sessions/{sid}"
             sent = client.post(url+"/turns", headers={"Idempotency-Key":"team"},
@@ -173,4 +186,5 @@ class LocalChatTests(unittest.TestCase):
             self.assertEqual(turn["model_ms"],15.1)
             local_model.assert_not_called()
             team.assess.assert_called_once()
+            self.assertEqual(team.assess.call_args.kwargs["model"], "team-gemini")
         team.close.assert_called_once()

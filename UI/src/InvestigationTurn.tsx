@@ -51,18 +51,38 @@ function Cite({ event, inspect }: { event: Source; inspect: Inspect }) {
 
 export function Answer({ turn, inspect }: { turn: Turn; inspect: Inspect }) {
   const sources = new Map(turn.timeline.map((row) => [row.id, row]));
-  return (
-    <p className="answer-text">
-      {turn.answer.split(/(\[E\d+\])/g).map((part, i) => {
-        const source = sources.get(part.slice(1, -1));
-        return source && /^\[E\d+\]$/.test(part) ? (
-          <Cite key={i} event={source} inspect={inspect} />
-        ) : (
-          part
-        );
-      })}
-    </p>
-  );
+  // Render only the Markdown used in answers. Log text and links stay inert.
+  function inline(text: string) {
+    return text.split(/(\[E\d+\]|\*\*[^*\n]+\*\*)/g).map((part, i) => {
+      if (part.startsWith("**") && part.endsWith("**"))
+        return <strong key={i}>{part.slice(2, -2)}</strong>;
+      const source = sources.get(part.slice(1, -1));
+      return source && /^\[E\d+\]$/.test(part)
+        ? <Cite key={i} event={source} inspect={inspect} />
+        : part;
+    });
+  }
+  const lines = turn.answer.split("\n");
+  const blocks = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (line.startsWith("### ")) {
+      blocks.push(<h3 key={i}>{inline(line.slice(4))}</h3>);
+    } else if (line.startsWith("- ")) {
+      const items = [];
+      const start = i;
+      while (lines[i]?.trim().startsWith("- ")) {
+        items.push(<li key={i}>{inline(lines[i].trim().slice(2))}</li>);
+        i++;
+      }
+      blocks.push(<ul key={start}>{items}</ul>);
+      i--;
+    } else {
+      blocks.push(<p key={i}>{inline(line)}</p>);
+    }
+  }
+  return <div className="answer-text">{blocks}</div>;
 }
 
 export function Activity({ turn }: { turn: Turn }) {

@@ -1,6 +1,6 @@
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import type { Result } from "./ChatEvidence";
-import type { Source } from "./incidentEvidence";
+import { timelineSummary, type Source } from "./incidentEvidence";
 import type { Room } from "./sessionNavigation";
 
 export async function incidentPdf(
@@ -132,6 +132,7 @@ export async function incidentPdf(
     timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric",
     hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   });
+  const day = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata" });
   const range = records.length
     ? [...new Set([records[0], records[records.length - 1]].map(
         (r) => period.format(new Date(r.timestamp)),
@@ -157,8 +158,27 @@ export async function incidentPdf(
   }
   if (!investigations.some((t) => t.hypotheses?.[0]?.summary)) {
     const last = completed.filter((t) => t.timeline.length).pop();
-    const brief = last?.answer.replace(/\s*\[E\d+\]/g, "").trim();
+    const brief = last?.answer.split("\n\n")[0]
+      .replace(/^### .*\n/, "").replace(/\s*\[E\d+\]|\*\*|^- /gm, "").trim();
     await paragraph(brief || "No cause was established from the available evidence.");
+  }
+
+  const steps = timelineSummary(records);
+  if (steps.length) {
+    const stamp = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata", hourCycle: "h23",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+      ...(day.format(new Date(records[0].timestamp)) !== day.format(new Date(records[records.length - 1].timestamp))
+        ? { day: "2-digit", month: "short" } : {}),
+    });
+    ensure(54 + steps.length * 20);
+    await section("Timeline highlights   /   IST");
+    for (const step of steps) {
+      text(stamp.format(new Date(step.timestamp)), left, y, 10, bold, blue);
+      text(step.label, left + 100, y, 10.5);
+      text(step.service, left + 407, y, 10, regular, muted);
+      y += 20;
+    }
   }
 
   const metrics = new Map<string, Source>();

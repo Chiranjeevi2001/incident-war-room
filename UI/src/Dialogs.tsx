@@ -75,7 +75,7 @@ export function SourceDetails({
   return (
     <Modal title="Original log line" close={close}>
       <p className="muted">
-        {e.id} · {label(e)} · {e.level}
+        {e.id && e.id + " · "}{label(e)} · {e.level}
       </p>
       <h3>{e.message}</h3>
       <p>{e.timestamp}</p>

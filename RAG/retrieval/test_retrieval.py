@@ -343,15 +343,15 @@ class AssessmentTests(unittest.TestCase):
 
     def test_impact_plan_accepts_one_fence_and_rejects_untrusted_parameters(self):
         ai = OCIModels(None, "compartment", "us-ashburn-1")
-        good = '{"measure":"sign_ins","focus":"overview"}'
+        good = '{"measure":"sign_ins","focus":"overview","effects":["access","invented"]}'
         with patch.object(ai, "_chat") as chat:
             chat.return_value = "```json\n" + good + "\n```"
-            self.assertEqual(ai.plan_impact("How big?", {"merchant_unauthorized"}), ("sign_ins", "overview"))
+            self.assertEqual(ai.plan_impact("How big?", {"merchant_unauthorized"}, {"sign_ins": {"access": "Sign-in blocked"}}), ("sign_ins", "overview", ("access",)))
             for bad in [good + " prose", good.replace("sign_ins", "arbitrary"),
                         good.replace("}", ',"count":900}'), "[]"]:
                 chat.return_value = bad
                 with self.assertRaises(RetrievalError):
-                    ai.plan_impact("How big?", {"merchant_unauthorized"})
+                    ai.plan_impact("How big?", {"merchant_unauthorized"}, {"sign_ins": {"access": "Sign-in blocked"}})
 
     def test_json_fence_and_schema_validation(self):
         valid={"candidates":[],"unknowns":["No impact"],"follow_up":None}

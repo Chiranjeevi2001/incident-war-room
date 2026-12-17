@@ -13,6 +13,20 @@ const projection = import(
   "data:text/javascript;base64," + Buffer.from(code).toString("base64")
 );
 
+test("request outcomes distinguish authorization, exhausted retries and later recovery", async () => {
+  const { requestOutcome, requestStep, deriveIncident } = await projection;
+  const auth = record("a", 1, "payments-svc", "authorized");
+  const retry = record("b", 2, "ledger-svc", "write_retry", {retry_in_ms:400});
+  const failed = record("c", 3, "ledger-svc", "ledger_write_retry_exhausted", {attempt:3, payment_id:"p"});
+  const posted = record("d", 4, "ledger-svc", "write_committed");
+  assert.equal(deriveIncident([failed], true).groups.length, 1);
+  assert.match(requestOutcome([auth]), /unknown/);
+  assert.match(requestStep(retry), /400 ms/);
+  assert.match(requestStep(failed), /3 attempts/);
+  assert.match(requestOutcome([auth, retry, failed]), /authorized, but the ledger write failed/);
+  assert.match(requestOutcome([auth, retry, failed, posted]), /recorded in the ledger/);
+});
+
 function record(id, second, service, event, fields = {}, options = {}) {
   return {
     id,
@@ -216,4 +230,19 @@ test("shows IDs from single records, scopes repeated IDs to each dataset and ret
   assert.ok(result.traceRefs.includes(failure));
   assert.ok(result.traceRefs.includes(other));
   assert.deepEqual(deriveIncident([noTrace]).traceRefs, []);
+});
+
+test("report highlights keep actual timestamps, collapse repeats and retain recovery", async () => {
+  const { timelineSummary } = await projection;
+  const events = [
+    record("A", 1, "db-proxy", "primary_failover"),
+    record("B", 2, "ledger-svc", "ledger_write_retry_exhausted"),
+    record("C", 3, "ledger-svc", "ledger_write_retry_exhausted"),
+    record("D", 4, "db-proxy", "primary_available"),
+  ];
+  const steps = timelineSummary(events);
+  assert.deepEqual(steps.map(s => s.timestamp), [events[0], events[1], events[3]].map(e => e.timestamp));
+  assert.match(steps[2].label, /accepted writes/);
+  assert.deepEqual(timelineSummary([]), []);
+  assert.equal(timelineSummary([record("Z", 5, "other", "unknown")]).length, 1);
 });

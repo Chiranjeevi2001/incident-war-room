@@ -24,7 +24,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from API.session_history import Chats, ROOM
 from RAG.retrieval import RetrievalError
-from Application.investigation_evidence import CITATION, TRACE_ID, FIXTURE, RoomEvidence, evidence_source
+from Application.investigation_evidence import CITATION, TRACE_ID, FIXTURE, RoomEvidence, evidence_source, _timeline_rows
 from Integrations import fixture_gemini
 from Integrations import chat_models
 from syntheticDataGenerator.payloom.json_logs import _redact_text
@@ -82,9 +82,9 @@ def investigate(chats, evidence, tid, question, model, started, team=None, fixtu
         prior = chats.previous_evidence(tid, use_focus=implicit_trace)
         assessment = {}
         if team is not None:
-            result = team.assess(question, emit, prior_events=prior,
+            result = team.assess(question, emit, model=model, prior_events=prior,
                                  incident_events=chats.last_investigation(tid) if prior else [])
-            assessment = {field:result[field] for field in ("hypotheses","unknowns","coverage","timings","proposal","scope")
+            assessment = {field:result[field] for field in ("hypotheses","unknowns","coverage","timings","proposal","scope","customer_draft")
                           if field in result}
             events = result["timeline"]
             answer, label, model_ms = result["answer"], result["model_label"], result["model_ms"]
@@ -105,8 +105,8 @@ def investigate(chats, evidence, tid, question, model, started, team=None, fixtu
         citations = set(re.findall(r"\[(E[0-9]+)\]", answer))
         if not citations <= known:
             raise ValueError("Invalid answer citation")
-        if events:
-            emit("Citation check", f"Checked {len(citations)} answer references against this timeline.")
+        if citations:
+            emit("Citation check", f"Verified all {len(citations)} citations in the answer against the timeline.")
         chats.update(tid, status="completed", answer=answer, timeline=events, model_label=label, model_ms=model_ms,
                      elapsed_ms=round((monotonic()-started)*1000), **assessment)
     except Exception as exc:
@@ -146,15 +146,18 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None, gemini_f
         return chats.pinned(sid, owner_key(token), adapters)
 
     def offered_profiles():
-        hosted = {"id": "team-gemini", "label": "OCI · Gemini 2.5 Flash",
-                  "available": team is not None, "detail": "Cohere retrieval and Gemini evidence assessment on the team dataset."}
         if team is not None:
-            return [{"id":"auto", "label":"Auto", "available":True, "detail":"Team OCI retrieval and assessment."}, hosted]
+            from Application.team_retrieval import CHAT_PROFILES
+            providers = {"google": "Google", "xai": "xAI"}
+            return [{"id": "auto", "label": "Auto", "available": True, "detail": "Use Gemini 2.5 Flash by default."},
+                    *[{"id": key, "label": label, "available": True,
+                       "detail": f"Send redacted evidence to {providers[model.split('.')[0]]} via OCI."}
+                      for key, (model, label) in CHAT_PROFILES.items()]]
         if fixture_model is not None:
             return [*chat_models.profiles(), {"id":fixture_gemini.PROFILE, "label":fixture_gemini.LABEL,
                     "available":True, "detail":"The suggested question and redacted fixture observations go through OCI Ashburn to Google us-east4."}]
-        hosted["detail"] = "Available when this server is connected to a READY Oracle dataset."
-        return [*chat_models.profiles(), hosted]
+        return [*chat_models.profiles(), {"id": "team-gemini", "label": "OCI · Gemini 2.5 Flash",
+                "available": False, "detail": "Requires a READY Oracle dataset."}]
 
     @asynccontextmanager
     async def lifetime(app):
@@ -254,6 +257,22 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None, gemini_f
         value = chats.session(sid, owner_key(token), source)
         value["room"] = room_info(adapters[source])["rooms"][0]
         return value
+
+    @app.get("/api/v1/sessions/{sid}/turns/{tid}/trace")
+    def request_trace(sid: str, tid: str, event_id: str,
+                      token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
+        source = pinned(sid, token)
+        trace_id, turn = chats.trace_source(sid, owner_key(token), source, tid, event_id)
+        adapter = adapters[source] or evidence
+        try:
+            events = adapter.trace_events(trace_id, turn.get("scope"))
+        except (RetrievalError, ValueError) as exc:
+            raise HTTPException(503, "Could not load this request in the original time window.") from exc
+        citations = {e["event_id"]: e["id"] for e in turn["timeline"] if e.get("trace_id") == trace_id}
+        if (not citations.keys() <= {e.event_id for e in events}
+                or any(e.trace_id != trace_id or e.dataset_id != adapter.dataset_id for e in events)):
+            raise HTTPException(409, "The request could not be verified against this answer.")
+        return {"events": _timeline_rows(events, citations=citations, relations={})}
 
     @app.post("/api/v1/sessions/{sid}/turns/{tid}/decision")
     def review(sid: str, tid: str, body: Review, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):

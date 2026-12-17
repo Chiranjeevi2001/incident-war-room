@@ -31,12 +31,15 @@ Nginx serves the React bundle and proxies same-origin API requests to the intern
 
 ## Investigate
 
-- Choose **Auto** or **OCI · Gemini 2.5 Flash**. Both use Cohere retrieval and Gemini assessment for the overnight investigation. Exact trace, metric, certificate, failover and saturation checks use scoped Oracle queries. The menu reads the server's model profiles.
+- Choose **Gemini 2.5 Flash**, **Gemini 2.5 Flash-Lite** or **Grok 4.20**. **Auto** uses Flash. The selected model receives redacted investigation data via OCI. Cohere handles search embeddings and reranking. Exact trace, metric, certificate, failover and saturation checks use scoped Oracle queries. The menu reads the server's model profiles.
 - Ask **Why did payments fail around 2 a.m.?** Open the timeline, request trace, or all retrieved logs. Measurements come from the approved window and have their own source links. They do not influence the model ranking.
-- Click a source to inspect the exact object, line number, fields and event ID. Choose **Use this trace** and ask **Show this trace**. A direct trace ID or citation such as **Show E1** takes priority. E numbers refer to the previous evidence-bearing turn.
-- After an investigation or a runbook decision, ask **How big was the impact?** On the two-day dataset, open **Investigation steps** to see which measurement the Impact Analyst checked in Oracle.
+- Open **Request trace** to follow one payment across services. Choose a trace ID to load its events in the original search window. Each step opens the source log. The elapsed time spans the first and last recorded events. If the lookup fails, the view labels the saved events as partial and offers a retry.
+- Scroll through **All logs** within the answer. Click a source to inspect the exact object, line number, fields and event ID. Choose **Use this trace** and ask **Show this trace**. A direct trace ID or citation such as **Show E1** takes priority. E numbers refer to the previous evidence-bearing turn.
+- After an investigation or a runbook decision, ask **How big was the impact?** On the two-day dataset, the answer separates verified facts from possible customer experiences and gives a next check. Open **Investigation steps** to see which measurement was checked in Oracle.
+- Ask **How should I communicate the fix with the customers?** after an investigation. **Copy customer update** copies just the current draft. The recovery checklist, citations and example for after verification stay in the chat. Nothing is sent.
 - Watch the investigation steps appear as the search runs. Expand **Investigation steps** above a finished answer to see each update and its time.
-- Select **Report** to preview or download a PDF of the findings, measured impact, suggested runbook and review decision. Each answer with evidence and each runbook decision creates a version. Open the source lines in the report sidebar to inspect the logs.
+- Steps follow the work performed for that question. A model review of the shortlisted groups comes before timeline building. The backend then checks the cited records against the timeline. Direct log lookups skip model review.
+- Select **Report** to preview or download a PDF of the findings, up to five timeline highlights in IST, measured impact, suggested runbook and review decision. Each answer with evidence and each runbook decision creates a version. Open the source lines in the report sidebar to inspect the logs.
 - When evidence supports a runbook, approve, reject or select an applicable alternative. For high risk, type the selected ID exactly. The [session API](../API/README.md) records the decision and creates a new report version. An engineer executes the procedure separately.
 
 ## Check changes

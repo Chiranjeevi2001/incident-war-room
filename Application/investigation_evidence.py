@@ -37,6 +37,7 @@ TOPIC = re.compile(r"payment|checkout|fraud|gateway|pool|timeout|timed out|504|c
 CITATION = re.compile(r"\bE[0-9]{1,4}\b", re.I)
 TRACE_ID = re.compile(r"(?<![\w-])[a-f0-9]{8,32}(?![\w-])", re.I)
 TRACE = re.compile(r"\btrace(?:[ _-]id)?\b", re.I)
+SIGN_IN = re.compile(r"\b(?:401s?|auth-svc|(?:log|sign)[ -]?ins?|certificate)\b", re.I)
 FOLLOWUP = re.compile(
     r"\b(?:that|this|same|previous|last) (?:trace|event|record|line|observation|service)\b|"
     r"\bwhich service (?:was|is) (?:that|it)\b|\bwhat (?:was|is) (?:that|it)\b", re.I)
@@ -52,8 +53,8 @@ def _scope_problem(question, reference=False, *, continuous=False):
     if continuous:
         if re.search(r"\b(?:UTC|GMT|PST|PDT|EST|EDT|CET)\b", question, re.I):
             return "This room accepts incident times in IST."
-        if not reference and not TOPIC.search(question) and not re.search(
-                r"\b(?:ledger|db-proxy|trace|401s?|auth-svc|logins?|certificate|merchants?|latency|traffic|failover|notification-svc|sms)\b", question, re.I):
+        if not reference and not TOPIC.search(question) and not SIGN_IN.search(question) and not re.search(
+                r"\b(?:ledger|db-proxy|trace|merchants?|latency|traffic|failover|notification-svc|sms)\b", question, re.I):
             return "Please ask about a PayLoom service, symptom or request trace."
         return None
     dates = re.findall(r"\b\d{4}-\d\d-\d\d\b", question)
@@ -75,7 +76,7 @@ def _scope_problem(question, reference=False, *, continuous=False):
             return "Insufficient evidence. The requested time is outside 01:45–02:15 IST."
         if (hour, minute) != (2, 0):
             return "This room reconstructs the incident around 02:00 IST; an exact-time search needs a narrower plan."
-    if re.search(r"\b(auth-svc|notification-svc|notifications?|sms|logins?|certificate|401s?)\b", question, re.I):
+    if SIGN_IN.search(question) or re.search(r"\b(notification-svc|notifications?|sms)\b", question, re.I):
         return "The selected snapshot has no auth-svc or notification-svc logs."
     if not reference and not TOPIC.search(question) and not re.search(r"\bledger|db-proxy|\btrace\b", question, re.I):
         return "The question needs a payment symptom, supported service or trace ID in INC-001."
@@ -93,6 +94,15 @@ def _is_failure(event):
     if re.search(r"\b(returned|completed|committed|reassigned|forwarded|authorized|recorded)\b", event.message, re.I):
         return False
     return bool(re.search(r"\b(exhausted|timeout|failed|timed out)\b", event.message, re.I))
+
+
+def _timeline_rows(events, *, citations=None, relations=None):
+    return [dict(id=f"E{i}" if citations is None else citations.get(e.event_id, ""),
+                 event_id=e.event_id, dataset_id=e.dataset_id, service=e.service,
+                 timestamp=e.timestamp, level=e.level, message=e.message, trace_id=e.trace_id,
+                 fields=e.fields.copy(), source=e.source_ref.object_key, line=e.source_ref.line_number,
+                 relation=relations.get(e.event_id, "same_trace") if relations is not None else "observation")
+            for i, e in enumerate(events, 1)]
 
 
 class RoomEvidence:
@@ -158,6 +168,9 @@ class RoomEvidence:
         traces = {event.trace_id for event in seeds if event.trace_id and event.level in {"WARN", "ERROR"}}
         return sorted({e.event_id: e for e in [*seeds, *(r for r in self._index if r.trace_id in traces
                        and r.service in services and window.contains(r.when))]}.values(), key=event_order)
+
+    def trace_events(self, trace_id, scope):
+        return sorted((e for e in self._index if e.trace_id == trace_id), key=event_order)
 
     def _references(self, question, prior_events):
         """Map turn-local citations back to allowed original IDs; ignore copied event content."""
@@ -269,8 +282,9 @@ class RoomEvidence:
         emit("Incident Commander", "Selected the INC-001 payment window, 01:45–02:15 IST on December 15.")
         if seed is None:
             seed = self._select(question)
-        emit("Evidence Retriever", f"Searched {len(self._index)} eligible records in {len(self.services)} services; "
-             f"selected {len(seed)} original records. Local deterministic retrieval.")
+            emit("Evidence Retriever", f"Selected {len(seed)} records from {len(self._index)} local logs.")
+        else:
+            emit("Evidence Retriever", f"Matched {len(seed)} records to the requested references.")
         if not seed:
             return []
         selected = self.events(self.dataset_id, seed, self.services, WINDOW)
@@ -283,11 +297,8 @@ class RoomEvidence:
         originals = resolve_events(self._ctx, self.dataset_id, [e.event_id for e in result])
         if originals.unresolved_ids or originals.events != result:
             raise ValueError("The selected evidence could not be resolved in this snapshot.")
-        emit("Timeline Builder", f"Resolved {len(originals.events)} original events in timestamp order and checked their citations.")
-        return [dict(id=f"E{i}", event_id=e.event_id, dataset_id=self.dataset_id, service=e.service,
-                     timestamp=e.timestamp, level=e.level, message=e.message, trace_id=e.trace_id,
-                     fields=e.fields.copy(), source=e.source_ref.object_key, line=e.source_ref.line_number,
-                     relation=seed.get(e.event_id, "same_trace")) for i,e in enumerate(originals.events, 1)]
+        emit("Timeline Builder", f"Ordered {len(originals.events)} events by time and verified the original records.")
+        return _timeline_rows(originals.events, relations=seed)
 
 
 def evidence_source():
