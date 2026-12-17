@@ -14,3 +14,17 @@
 **/.env*
 **/*.pem
 **/*.key
+!API/
+!API/*.py
+!API/requirements-local.txt
+!Integrations/
+!Integrations/*.py
+!Application/
+!Application/*.py
+!Application/fixtures/
+!Application/fixtures/inc001_excerpt.json
+!RAG/ingestion/
+!RAG/ingestion/pilot/
+!RAG/ingestion/pilot/pilot_db.py
+
+!syntheticDataGenerator/data/runbooks.json

@@ -98,6 +98,7 @@ class OracleEvidenceStore:
             region=cfg.get("embedding_region", ""), services=cfg.get("services", []), window=window,
             coverage_verified=((cfg.get("version"), cfg.get("selection")) in {
                 ("payloom-inc001-ingest-v1", "exact slice before chunking"),
+                ("payloom-continuous-v1", "complete two-day partitions"),
                 ("payloom-multiwindow-ingest-v1", "exact disjoint slices before chunking")}
                 and (cfg.get("version") != "payloom-multiwindow-ingest-v1" or bool(cfg.get("coverage_windows")))),
             coverage_windows=cfg.get("coverage_windows") or [],
@@ -245,6 +246,42 @@ class OracleEvidenceStore:
             rows = self.read(sql, dict(self.scope(dataset_id, services, window), ids=json.dumps(batch)))
             events.extend(event_from_row(row) for row in rows)
         return sorted(events, key=event_order)
+
+    def room_events(self, dataset_id, services, window, event_types):
+        """Exact structured observations inside the session's permitted services and time."""
+        sql = f"""SELECT {self.projection()} {self.joins()}
+          WHERE e.dataset_id=:d AND e.service_name IN ({self.service_sql()})
+            AND e.event_utc>=:start_utc AND e.event_utc<:end_utc
+            AND JSON_VALUE(e.record_json, '$.fields.event') IN ({self.ids_sql('types')})
+          """ + self.order_sql()
+        binds = dict(self.scope(dataset_id, services, window), types=json.dumps(event_types))
+        return [event_from_row(row) for row in self.read(sql, binds)]
+
+    def impact_measurements(self, dataset_id, services, window):
+        """Resolve measured rates separately from the model's ranked hypotheses."""
+        sql = f"""SELECT {self.projection()} {self.joins()}
+          WHERE e.dataset_id=:d AND e.service_name IN ({self.service_sql()})
+            AND e.event_utc>=:start_utc AND e.event_utc<:end_utc
+            AND JSON_VALUE(e.record_json, '$.fields.observed_pct' RETURNING NUMBER) BETWEEN 0 AND 100
+            AND JSON_VALUE(e.record_json, '$.fields.baseline_pct' RETURNING NUMBER) BETWEEN 0 AND 100
+          """ + self.order_sql()
+        return [event_from_row(row) for row in self.read(sql, self.scope(dataset_id, services, window))]
+
+    def failed_checkout_trace(self, dataset_id, services, window):
+        """Find an actual failed checkout with a gateway response and a payment hop."""
+        events = self.table("PLP1_R_EVENTS")
+        sql = f"""SELECT e.trace_id FROM {events} e
+          WHERE e.dataset_id=:d AND e.service_name='api-gateway'
+            AND e.service_name IN ({self.service_sql()})
+            AND e.event_utc>=:start_utc AND e.event_utc<:end_utc
+            AND JSON_VALUE(e.record_json, '$.fields.status' RETURNING NUMBER) >= 400
+            AND EXISTS (SELECT 1 FROM {events} p
+              WHERE p.dataset_id=e.dataset_id AND p.trace_id=e.trace_id
+                AND p.service_name='payments-svc' AND p.service_name IN ({self.service_sql()})
+                AND p.event_utc>=:start_utc AND p.event_utc<:end_utc)
+          ORDER BY e.event_utc,e.event_id FETCH FIRST 1 ROW ONLY"""
+        rows = self.read(sql, self.scope(dataset_id, services, window))
+        return rows[0][0] if rows else None
 
     def trace_events(self, dataset_id, trace_ids, services, window):
         if not trace_ids:

@@ -1,41 +1,56 @@
-# INC-001 investigation workspace
+# PayLoom incident chat
 
 ## PayLoom V1
 
 The V1 application is served by `API.app`. Its chat workspace uses the supplied PayLoom prototype's visual design and connects to the configured investigation API. Chats, progress, evidence, source lookups, review decisions, and reports come from that API. The timeline, trace, and measurement views use the records returned for the investigation. Follow-ups use saved incident findings when possible and ask for a decision before starting another investigation. The report dialog downloads a PDF for the selected investigation.
 
-For the V1 environment and isolated-schema requirements, see [LOCAL_SETUP.md](../LOCAL_SETUP.md). The instructions below describe the separate legacy local workspace.
+For the V1 environment and isolated-schema requirements, see [LOCAL_SETUP.md](../LOCAL_SETUP.md).
 
-Enter **Night payment failures**, choose a model and submit **Why did payments fail around 2 a.m.?** Submitting a question shows the investigation activity as the server reports it. For the matched INC-001 failure, the first result identifies the payment trace and shows the first observed failure, payment timeout and gateway response with their individual times and citations. The earlier deployment has its own trace. Its target, pool limit and timing explain why it is a likely trigger. Other results retain the model assessment and show the trace IDs available in their cited records. The service trace links timestamped records with the same trace ID. A separate panel shows measured impact and the complete source timeline is expandable. The model and total response times come from the recorded run. Open a citation to inspect the source object, original line, trace and fields. Ask **Show E4** to inspect that record within the same session.
+## Docker session chat
 
-## Agents
+Open [PayLoom](http://127.0.0.1:8080) after starting the two containers below. The landing page starts a blank chat. Submit a question to create a session. Each tab has its own conversation URL. The sidebar lists this browser owner's sessions for the configured datasets. Each conversation stays pinned to its original evidence.
 
-Open **Agents** in the sidebar to explore the chat stages, how log retrieval grounds an answer, and which session data survives a reload. The LangGraph tab describes the workflow on the team’s `Agent-orch` branch and links to its executable definition. For a specific run, open its conversation and expand **Investigation steps**.
+## Run with Oracle and OCI
 
-## Sessions and final reports
-
-Expand **Incidents → War rooms → PayLoom / INC-001** to see your dated sessions. Open a session to return to its conversation, or choose **Final report** and a saved version. On the landing page, **Start new session** opens an empty chat. **Resume previous** restores the most recently updated conversation that contains a question. The card shows its title. The sidebar’s **New session** action also starts an empty chat. The generic `#chat` link opens the landing page. A link containing a session ID opens that saved session directly. Each browser tab keeps its own selection. The sidebar offers older sessions in pages.
-
-A completed turn with evidence saves a report version. The report references the original questions, timings, answers and log records through that turn. A later failure or empty search leaves earlier versions available. Open a citation and select **Use this trace for follow-ups** to pin that trace to the session. The composer shows the pinned ID and a **Clear** action. An explicit citation or trace in a question takes priority.
-
-## Run locally
-
-From the repo root on macOS or Linux with Python 3.11+ and Node.js 18+:
+Run from the repository root with Docker Compose. The backend needs the private retrieval env file and wallet described in [the retrieval guide](../RAG/retrieval/README.md). With no dataset override, Compose uses the six-service INC-001 pilot. Set `PAYLOOM_TEAM_DATASET_ID` to a [full snapshot](../RAG/README.md) to search eight services on 14–15 December 2026. Set `PAYLOOM_PREVIOUS_DATASET_ID` to the original pilot ID to keep its chats available. The example uses a local OCI API-key profile. Use only the private key that matches the profile named in the env file.
 
 ```sh
-python3 -m venv .venv
-.venv/bin/pip install -r API/requirements-local.txt
-cd UI
-npm ci
-npm run build
-cd ..
-.venv/bin/python -m API.local_chat
+mkdir -p .local/chat
+chmod 700 .local/chat
+export PAYLOOM_UID=$(id -u) PAYLOOM_GID=$(id -g)
+export PAYLOOM_CONFIG="$HOME/.config/payloom"
+export OCI_CLI_CONFIG_FILE="$HOME/.oci/config"
+export PAYLOOM_OCI_KEY_FILE=/absolute/path/to/profile-key.pem
+docker compose up --build -d --wait
+docker compose ps
 ```
 
-Open [the local workspace](http://127.0.0.1:8765). The server and browser use the same loopback origin. A fresh checkout uses the small, redacted December 15 excerpt. Set `PAYLOOM_ROOM_SNAPSHOT` to a frozen INC-001 export before startup to use the larger six-service sample.
+Use `docker-compose` in place of `docker compose` with the standalone CLI. Set `PAYLOOM_PORT` to override port 8080. Set `PAYLOOM_TEAM_DATASET_ID` to use another READY dataset covering this room. If large OCI requests fail with TLS record errors on a local connection, set `PAYLOOM_PACE_OCI_UPLOADS=1` before starting. It sends the same signed bytes in smaller writes with a short delay. Certificate and hostname checks remain enabled.
 
-## Models and evidence
+Nginx serves the React bundle and proxies same-origin API requests to the internal FastAPI service. Only the UI port is published, on loopback. The API runs one process, owns the SQLite session store in `.local/chat` and mounts the wallet, env file, OCI config and key read-only. Protect the store like the source evidence. Restarting the containers retains it. Use the same host name and browser profile to restore history. This service uses a browser ownership cookie and has no user login. Keep it on loopback.
 
-The on-device profiles discover locally installed Qwen weights. Start Ollama locally, then run `ollama pull qwen2.5:1.5b` or `ollama pull qwen2.5:0.5b` to enable a profile. Auto selects an installed model. **Evidence only** returns original log observations and leaves the model duration empty. The local snapshot path selects records by their fields, service and trace before using the shared timeline and citation resolver.
+## Investigate
 
-To run against a READY pilot with the team's OCI models, start the backend with the server-side dataset and retrieval settings in the API guide. That mode uses Oracle retrieval, Cohere Embed 4, Cohere Rerank 4 Fast and Gemini 2.5 Flash assessment. [Backend and configuration](../API/README.md) · [Retrieval library](../RAG/retrieval/README.md)
+- Choose **Auto** or **OCI · Gemini 2.5 Flash**. Both use Cohere retrieval and Gemini assessment for the overnight investigation. Exact trace, metric, certificate, failover and saturation checks use scoped Oracle queries. The menu reads the server's model profiles.
+- Ask **Why did payments fail around 2 a.m.?** Open the timeline, request trace, or all retrieved logs. Measurements come from the approved window and have their own source links. They do not influence the model ranking.
+- Click a source to inspect the exact object, line number, fields and event ID. Choose **Use this trace** and ask **Show this trace**. A direct trace ID or citation such as **Show E1** takes priority. E numbers refer to the previous evidence-bearing turn.
+- After an investigation or a runbook decision, ask **How big was the impact?** On the two-day dataset, open **Investigation steps** to see which measurement the Impact Analyst checked in Oracle.
+- Watch the investigation steps appear as the search runs. Expand **Investigation steps** above a finished answer to see each update and its time.
+- Select **Report** to preview or download a PDF of the findings, measured impact, suggested runbook and review decision. Each answer with evidence and each runbook decision creates a version. Open the source lines in the report sidebar to inspect the logs.
+- When evidence supports a runbook, approve, reject or select an applicable alternative. For high risk, type the selected ID exactly. The [session API](../API/README.md) records the decision and creates a new report version. An engineer executes the procedure separately.
+
+## Check changes
+
+From `UI/`, run `npm ci`, `npm test` and `npm run build`. The existing `npm run test:browser` checks the separate V1 application. With Docker running, use `npm run test:session` for the live session workflow. It uses Chrome, creates a private test conversation and sends the payment question to OCI. Set `PAYLOOM_CHROME` to override the local Chrome path.
+
+## Full-snapshot checks
+
+Use the same port as the running containers. For example, with `PAYLOOM_PORT=8081` in the private Compose env file, open [PayLoom on 8081](http://127.0.0.1:8081) and run these commands from the repository root.
+
+```sh
+export PAYLOOM_PORT=8081
+python3 -m evaluation.session_golden
+npm --prefix UI run test:session
+```
+
+The first command after the export saves the ten questions, expected outcomes, actual replies, timings and citation counts in `evaluation/results/session-golden.json`. The browser test creates its own sessions and records sample review decisions. Neither test runs remediation.

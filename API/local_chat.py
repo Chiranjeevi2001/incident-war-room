@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import secrets
 from time import monotonic
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Cookie, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from API.session_history import Chats, ROOM
+from RAG.retrieval import RetrievalError
 from Application.investigation_evidence import CITATION, TRACE_ID, FIXTURE, RoomEvidence, evidence_source
 from Integrations import fixture_gemini
 from Integrations import chat_models
@@ -56,6 +57,13 @@ class Question(BaseModel):
     model: str = Field(min_length=1, max_length=80)
 
 
+class Review(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["approve", "reject", "swap"]
+    runbook_id: str = Field(pattern=r"^RB-\d{2}$")
+    confirmation: str = Field(default="", max_length=32)
+
+
 def owner_key(token):
     return hashlib.sha256((token or "").encode()).hexdigest()
 
@@ -74,8 +82,9 @@ def investigate(chats, evidence, tid, question, model, started, team=None, fixtu
         prior = chats.previous_evidence(tid, use_focus=implicit_trace)
         assessment = {}
         if team is not None:
-            result = team.assess(question, emit, prior_events=prior)
-            assessment = {field:result[field] for field in ("hypotheses","unknowns","coverage","timings")
+            result = team.assess(question, emit, prior_events=prior,
+                                 incident_events=chats.last_investigation(tid) if prior else [])
+            assessment = {field:result[field] for field in ("hypotheses","unknowns","coverage","timings","proposal","scope")
                           if field in result}
             events = result["timeline"]
             answer, label, model_ms = result["answer"], result["model_label"], result["model_ms"]
@@ -103,6 +112,12 @@ def investigate(chats, evidence, tid, question, model, started, team=None, fixtu
     except Exception as exc:
         logger.warning("Investigation %s stopped (%s)", tid, type(exc).__name__)
         error = str(exc) if isinstance(exc, chat_models.ChatUnavailable) else "Could not complete the investigation."
+        if isinstance(exc, RetrievalError):
+            error = {
+                "MODEL_UNAVAILABLE": "OCI inference is unavailable. Please retry the question.",
+                "DEADLINE_EXCEEDED": "The investigation timed out. Please retry the question.",
+                "DATABASE_UNAVAILABLE": "Oracle evidence is unavailable. Please retry the question.",
+            }.get(exc.code, "The evidence could not be verified. Please retry the question.")
         chats.update(tid, status="failed", error=error, elapsed_ms=round((monotonic()-started)*1000))
 
 
@@ -120,6 +135,15 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None, gemini_f
         team = TeamRetrieval.from_settings(os.environ)
     evidence = team if team is not None else (evidence or evidence_source())
     dataset = f"{evidence.dataset_id}/{evidence.label}"
+
+    adapters = {dataset: team}
+    if team is not None and os.environ.get("PAYLOOM_PREVIOUS_DATASET_ID"):
+        from Application.team_retrieval import TeamRetrieval
+        old = TeamRetrieval(team.runtime, os.environ["PAYLOOM_PREVIOUS_DATASET_ID"])
+        adapters[f"{old.dataset_id}/{old.label}"] = old
+
+    def pinned(sid, token):
+        return chats.pinned(sid, owner_key(token), adapters)
 
     def offered_profiles():
         hosted = {"id": "team-gemini", "label": "OCI · Gemini 2.5 Flash",
@@ -172,10 +196,17 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None, gemini_f
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    def room_info(team):
+        if getattr(team, "continuous", False) is True:
+            return {"rooms":[dict(id=ROOM,title="PayLoom service incidents",summary="Investigate requests across eight services.",
+                                  status="Open",dataset_label=evidence.label,window_label="14–15 Dec 2026 · IST",
+                                  services=(team or evidence).services)]}
+        return {"rooms":[dict(id=ROOM,title="Night payment failures",summary="Investigate the 2 a.m. checkout failures across the PayLoom payment path.",
+                              status="Open",dataset_label=evidence.label,window_label="15 Dec 2026 · 01:45–02:15 IST",services=(team or evidence).services)]}
+
     @app.get("/api/v1/rooms")
     def rooms():
-        return {"rooms":[dict(id=ROOM,title="Night payment failures",summary="Investigate the 2 a.m. checkout failures across the PayLoom payment path.",
-                              status="Open",dataset_label=evidence.label,window_label="15 Dec 2026 · 01:45–02:15 IST",services=evidence.services)]}
+        return room_info(team)
 
     @app.get("/api/v1/model-profiles")
     def models():
@@ -197,29 +228,37 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None, gemini_f
                       limit: Annotated[int, Query(ge=1, le=100)] = 40):
         if room != ROOM:
             raise HTTPException(404, "Room unavailable.")
-        return chats.list_sessions(owner_key(token), dataset, offset, limit)
+        return chats.list_sessions(owner_key(token), tuple(adapters), offset, limit)
 
     @app.get("/api/v1/sessions/{sid}/reports")
     def reports(sid: str, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
-        return chats.report_versions(sid, owner_key(token), dataset)
+        return chats.report_versions(sid, owner_key(token), pinned(sid, token))
 
     @app.get("/api/v1/sessions/{sid}/reports/{version}")
     def report(sid: str, version: int, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
         if not 1 <= version <= 9223372036854775807:
             raise HTTPException(404, "Report version unavailable.")
-        return chats.report(sid, owner_key(token), dataset, version)
+        return chats.report(sid, owner_key(token), pinned(sid, token), version)
 
     @app.put("/api/v1/sessions/{sid}/focus")
     def set_focus(sid: str, body: TraceFocus, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
-        return chats.set_focus(sid,owner_key(token),dataset,body.turn_id,body.event_id)
+        return chats.set_focus(sid,owner_key(token),pinned(sid, token),body.turn_id,body.event_id)
 
     @app.delete("/api/v1/sessions/{sid}/focus")
     def clear_focus(sid: str, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
-        return chats.set_focus(sid,owner_key(token),dataset)
+        return chats.set_focus(sid,owner_key(token),pinned(sid, token))
 
     @app.get("/api/v1/sessions/{sid}")
     def transcript(sid: str, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
-        return chats.session(sid, owner_key(token), dataset)
+        source = pinned(sid, token)
+        value = chats.session(sid, owner_key(token), source)
+        value["room"] = room_info(adapters[source])["rooms"][0]
+        return value
+
+    @app.post("/api/v1/sessions/{sid}/turns/{tid}/decision")
+    def review(sid: str, tid: str, body: Review, token: Annotated[str | None, Cookie(alias=COOKIE)] = None):
+        return chats.decide(sid, owner_key(token), pinned(sid, token), tid, body.action,
+                            body.runbook_id, body.confirmation)
 
     @app.post("/api/v1/sessions/{sid}/turns",status_code=202)
     def submit(sid:str, body: Question, request:Request,
@@ -229,9 +268,12 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None, gemini_f
         question = ("Request for credentials withheld." if SENSITIVE_QUESTION.search(body.question)
                     else _redact_text(body.question))
         offered = {p["id"] for p in offered_profiles() if p["available"]}
-        turn, new = chats.start(sid,owner_key(token),dataset,key,question,body.model,offered)
+        active_dataset = pinned(sid, token)
+        if key.startswith("decision:"):
+            raise HTTPException(422, "Reserved submission key.")
+        turn, new = chats.start(sid,owner_key(token),active_dataset,key,question,body.model,offered)
         if new:
-            request.app.state.pool.submit(investigate,chats,evidence,turn["id"],question,body.model,started,team,fixture_model)
+            request.app.state.pool.submit(investigate,chats,evidence,turn["id"],question,body.model,started,adapters[active_dataset],fixture_model)
         return turn
 
     static = Path(ui_dir or ROOT/"UI"/"dist")

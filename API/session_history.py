@@ -109,6 +109,63 @@ class Chats:
             raise HTTPException(404, "Session unavailable.")
         return row
 
+    def pinned(self, sid, owner, allowed):
+        with self.db() as db:
+            row = db.execute("SELECT dataset FROM sessions WHERE id=? AND owner=? AND room_id=?",
+                             (sid, owner, ROOM)).fetchone()
+            if not row or row["dataset"] not in allowed:
+                raise HTTPException(404, "Session unavailable.")
+            return row["dataset"]
+
+    def decide(self, sid, owner, dataset, tid, action, selected, confirmation):
+        """Append a decision and a new report version. Original answers stay immutable."""
+        from Application.incident_signals import applicable
+
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            session = self.authorize(db, sid, owner, dataset)
+            source = db.execute("SELECT payload,position FROM turns WHERE session_id=? AND id=? AND state='completed'",
+                                (sid, tid)).fetchone()
+            proposal = json.loads(source["payload"]).get("proposal") if source else None
+            if not proposal:
+                raise HTTPException(404, "No recommendation on this answer.")
+            key = "decision:" + tid
+            old = db.execute("SELECT payload FROM turns WHERE session_id=? AND request_key=?", (sid, key)).fetchone()
+            if old:
+                saved = json.loads(old["payload"])
+                if saved.get("review") == dict(turn_id=tid, action=action, runbook_id=selected):
+                    return saved
+                raise HTTPException(409, "A decision has already been recorded.")
+            if db.execute("""SELECT 1 FROM turns WHERE session_id=? AND position>? AND
+                    (state IN ('queued','running') OR json_array_length(payload,'$.hypotheses')>0)""",
+                    (sid, source["position"])).fetchone():
+                raise HTTPException(409, "Review the latest investigation before deciding.")
+            items = {r["id"]: r for r in applicable(proposal["service"]) if r in proposal["options"]}
+            item = items.get(selected)
+            if not item or (action == "swap") == (selected == proposal["id"]):
+                raise HTTPException(422, "Choose an applicable runbook for this action.")
+            if action != "reject" and item["risk"] == "high" and confirmation != selected:
+                raise HTTPException(422, "Type the exact high-risk runbook ID to confirm.")
+            verb = {"approve": "Approved", "reject": "Rejected", "swap": "Approved alternative"}[action]
+            decision = f"{verb} {selected} · {item['title']} ({item['risk']} risk) for {proposal['service']}."
+            if action == "swap":
+                decision += f" Replaces {proposal['id']}."
+            decision += " No action was executed."
+            stamp = now()
+            position = session["turn_count"] + 1
+            turn = dict(id=str(uuid4()), question="Runbook review", answer=decision, status="completed",
+                        model_label=None, model_ms=None, elapsed_ms=None, error=None, timeline=[], activity=[],
+                        review=dict(turn_id=tid, action=action, runbook_id=selected), remediation_decision=decision,
+                        created_at=stamp, finished_at=stamp)
+            db.execute("""INSERT INTO turns(id,session_id,request_key,fingerprint,state,payload,position)
+                        VALUES (?,?,?,?,'completed',?,?)""", (turn["id"],sid,key,key,json.dumps(turn),position))
+            db.execute("UPDATE sessions SET turn_count=?,updated_at=? WHERE id=?", (position,stamp,sid))
+            db.execute("""INSERT INTO session_reports(session_id,version,source_turn_id,created_at)
+                        SELECT ?,COALESCE(MAX(version),0)+1,?,? FROM session_reports WHERE session_id=?""",
+                       (sid,turn["id"],stamp,sid))
+            self._invalidate_pages(db)
+            return turn
+
     def create(self, owner, dataset):
         sid = str(uuid4())
         with self.db() as db:
@@ -133,9 +190,9 @@ class Chats:
                     CASE WHEN json_array_length(t.payload,'$.timeline')>0 THEN 1 ELSE 0 END AS has_evidence,
                     (SELECT MAX(version) FROM session_reports WHERE session_id=s.id) AS latest_report_version
                 FROM sessions s LEFT JOIN turns t ON t.session_id=s.id AND t.position=s.turn_count
-                WHERE s.owner=? AND s.dataset=? AND s.room_id=?
+                WHERE s.owner=? AND s.dataset IN (SELECT value FROM json_each(?)) AND s.room_id=?
                 ORDER BY s.updated_at DESC,s.id DESC LIMIT ? OFFSET ?""",
-                (owner,dataset,ROOM,limit+1,offset)).fetchall()
+                (owner,json.dumps(dataset if isinstance(dataset, tuple) else [dataset]),ROOM,limit+1,offset)).fetchall()
         sessions = [dict(row, has_evidence=bool(row["has_evidence"])) for row in rows[:limit]]
         page = {"sessions":sessions,"has_more":len(rows)>limit}
         with self._pages_lock:
@@ -226,6 +283,25 @@ class Chats:
             self._invalidate_pages(db)
             return turn, True
 
+    @staticmethod
+    def _prior_rows(payload):
+        turn = json.loads(payload)
+        events = turn["timeline"]
+        if turn.get("scope"):
+            for event in events:
+                event["_scope"] = turn["scope"]
+        return events
+
+    def last_investigation(self, tid):
+        """Keep the last diagnosis available across shorter metric and trace replies."""
+        with self.db() as db:
+            row = db.execute("""SELECT prior.payload FROM turns current JOIN turns prior
+                ON prior.session_id=current.session_id AND prior.position<current.position
+                WHERE current.id=? AND prior.state='completed'
+                    AND json_array_length(prior.payload,'$.hypotheses')>0
+                ORDER BY prior.position DESC LIMIT 1""", (tid,)).fetchone()
+        return self._prior_rows(row[0]) if row else []
+
     def previous_evidence(self, tid, *, use_focus=False):
         with self.db() as db:
             if use_focus:
@@ -234,13 +310,13 @@ class Chats:
                 if focus:
                     source = db.execute("SELECT payload FROM turns WHERE session_id=? AND id=? AND state='completed'",
                                         (current["session_id"],focus["turn_id"])).fetchone()
-                    events = json.loads(source["payload"])["timeline"] if source else []
+                    events = self._prior_rows(source["payload"]) if source else []
                     return [e for e in events if e.get("event_id")==focus["event_id"] and e.get("trace_id")==focus["trace_id"]]
             row = db.execute("""SELECT prior.payload FROM turns current JOIN turns prior
                 ON prior.session_id=current.session_id AND prior.position<current.position
                 WHERE current.id=? AND prior.state='completed' AND json_array_length(prior.payload,'$.timeline')>0
                 ORDER BY prior.position DESC LIMIT 1""", (tid,)).fetchone()
-        return json.loads(row[0])["timeline"] if row else []
+        return self._prior_rows(row[0]) if row else []
 
     def update(self, tid, *, step=None, **values):
         with self.db() as db:

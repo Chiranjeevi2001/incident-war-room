@@ -95,7 +95,10 @@ def vector(values):
 
 
 def prepare(config, sources, events, chunks):
-    if not 1 <= len(sources) <= 16 or not 1 <= len(events) <= 50000 or not 1 <= len(chunks) <= 10000:
+    if config.get("version") == "payloom-continuous-v1":
+        if len(sources) != 16 or not 300000 <= len(events) <= 500000 or not 1 <= len(chunks) <= 11520:
+            raise ValueError("Expected two full days of eight services in two-minute windows")
+    elif not 1 <= len(sources) <= 16 or not 1 <= len(events) <= 50000 or not 1 <= len(chunks) <= 10000:
         raise ValueError("Import bounds are 1–16 objects, 1–50000 selected events and 1–10000 chunks")
     source_ids = {}
     source_rows = []
@@ -206,8 +209,12 @@ def load_pilot(conn, config, sources, events, chunks):
                     binds = ", ".join(f":{n}" for n in range(1, len(rows[0]) + 2))
                     if sizes:
                         writer.setinputsizes(*sizes)
-                    writer.executemany(f"INSERT INTO PLP1_{table} VALUES ({binds})",
-                                       [(dataset, *r) for r in rows])
+                    batch_size = 512 if table == "CHUNKS" else 5000
+                    for offset in range(0, len(rows), batch_size):
+                        writer.executemany(f"INSERT INTO PLP1_{table} VALUES ({binds})",
+                                           [(dataset, *r) for r in rows[offset:offset + batch_size]])
+                        if config.get("version") == "payloom-continuous-v1" and offset % (batch_size * 10) == 0:
+                            print("Staged", table, min(offset + batch_size, len(rows)), "of", len(rows), flush=True)
             if counts(cur, dataset) != expected:
                 raise ValueError("Staged counts do not reconcile")
             cur.execute("""SELECT COUNT(*) FROM PLP1_EVENTS e WHERE e.dataset_id=:d

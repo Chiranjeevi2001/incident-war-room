@@ -171,6 +171,10 @@ def _embed_batch(client, request):
         try:
             result = client.embed_text(request, retry_strategy=oci.retry.NoneRetryStrategy()).data
             return (result.embeddings_by_type or {}).get("float") or result.embeddings
+        except oci.exceptions.RequestException:
+            if attempt == 4:
+                raise
+            time.sleep(2 ** attempt)
         except oci.exceptions.ServiceError as exc:
             if attempt == 4 or exc.status not in {429, 500, 502, 503, 504}:
                 raise
@@ -189,6 +193,9 @@ def embed_cached(work, discovery, config, chunks):
     scope = [model, dim, ENDPOINT, dest["tenancy_id"], dest["compartment_id"], "SEARCH_DOCUMENT", "NONE"]
     signer = {"signer": discovery.signer} if discovery.signer else {}
     client = GenerativeAiInferenceClient(discovery.config, service_endpoint=ENDPOINT, **signer)
+    if config.get("version") == "payloom-continuous-v1":
+        from RAG.retrieval.cloud import configure_uploads
+        configure_uploads(client)
     new_vectors = 0
 
     with closing(sqlite3.connect(work / "inc001-vector-cache.sqlite")) as cache:

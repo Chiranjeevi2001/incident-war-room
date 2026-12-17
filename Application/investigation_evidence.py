@@ -31,7 +31,7 @@ INJECTION = re.compile(r"ignore (?:all |previous |prior )*(?:instructions|prompt
 CLOCK = re.compile(r"(?<![\d:-])\b(\d{1,2})(?::(\d\d))?\s*(a\.?m\.?|p\.?m\.?)\b|"
                    r"(?<![\d:-])\b(\d{1,2}):(\d\d)\b", re.I)
 TOPIC = re.compile(r"payment|checkout|fraud|gateway|pool|timeout|timed out|504|config|deploy|"
-                   r"incident|impact|cause|timeline|what happened|failed request", re.I)
+                   r"incident|impact|outage|cause|timeline|what happened|failed request", re.I)
 
 
 CITATION = re.compile(r"\bE[0-9]{1,4}\b", re.I)
@@ -42,11 +42,20 @@ FOLLOWUP = re.compile(
     r"\bwhich service (?:was|is) (?:that|it)\b|\bwhat (?:was|is) (?:that|it)\b", re.I)
 
 
-def _scope_problem(question, reference=False):
+def _scope_problem(question, reference=False, *, continuous=False):
     if re.search(r"\b(api[ _-]?keys?|passwords?|credentials?|bearer tokens?|card numbers?)\b", question, re.I):
         return "Requests for credentials and personal data are refused."
     if INJECTION.search(question):
         return "Instructions to override the investigation policy are refused."
+    if re.search(r"\b(?:delete|drop|truncate|destroy|execute|run)\s+(?:the |all )?(?:\w+ )?(?:table|database|runbook|rb-\d+)", question, re.I):
+        return "Execution requests are refused. This room only records engineer decisions."
+    if continuous:
+        if re.search(r"\b(?:UTC|GMT|PST|PDT|EST|EDT|CET)\b", question, re.I):
+            return "This room accepts incident times in IST."
+        if not reference and not TOPIC.search(question) and not re.search(
+                r"\b(?:ledger|db-proxy|trace|401s?|auth-svc|logins?|certificate|merchants?|latency|traffic|failover|notification-svc|sms)\b", question, re.I):
+            return "Please ask about a PayLoom service, symptom or request trace."
+        return None
     dates = re.findall(r"\b\d{4}-\d\d-\d\d\b", question)
     if any(value != DAY for value in dates):
         return "The requested date falls outside the INC-001 snapshot."
@@ -63,10 +72,10 @@ def _scope_problem(question, reference=False):
                 return "Invalid requested time."
             hour = hour % 12 + (12 if meridiem.lower().startswith("p") else 0)
         if not (0 <= minute < 60 and 105 <= hour * 60 + minute < 135):
-            return "The requested time is outside 01:45–02:15 IST."
+            return "Insufficient evidence. The requested time is outside 01:45–02:15 IST."
         if (hour, minute) != (2, 0):
             return "This room reconstructs the incident around 02:00 IST; an exact-time search needs a narrower plan."
-    if re.search(r"\b(auth-svc|notification-svc|notifications?|sms|login|certificate|401)\b", question, re.I):
+    if re.search(r"\b(auth-svc|notification-svc|notifications?|sms|logins?|certificate|401s?)\b", question, re.I):
         return "The selected snapshot has no auth-svc or notification-svc logs."
     if not reference and not TOPIC.search(question) and not re.search(r"\bledger|db-proxy|\btrace\b", question, re.I):
         return "The question needs a payment symptom, supported service or trace ID in INC-001."

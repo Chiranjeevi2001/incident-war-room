@@ -1,0 +1,37 @@
+name: payloom
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: API/Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.13-slim}
+    user: "${PAYLOOM_UID:-10001}:${PAYLOOM_GID:-10001}"
+    environment:
+      PAYLOOM_TEAM_DATASET_ID: ${PAYLOOM_TEAM_DATASET_ID:-76adff4de598c1764a9c19502a577c8196fd787c3f6c94a1e06995e2e14afd30}
+      PAYLOOM_PREVIOUS_DATASET_ID: ${PAYLOOM_PREVIOUS_DATASET_ID:-}
+      PAYLOOM_OCI_READ_TIMEOUT: ${PAYLOOM_OCI_READ_TIMEOUT:-26}
+      PAYLOOM_PACE_OCI_UPLOADS: ${PAYLOOM_PACE_OCI_UPLOADS:-0}
+      PAYLOOM_ENV_FILE: /run/secrets/retrieval.env
+      PAYLOOM_DB_WALLET_DIR: /run/secrets/wallet
+      OCI_CLI_CONFIG_FILE: /run/secrets/oci-config
+      PAYLOOM_OCI_KEY_FILE: /run/secrets/oci-key
+    volumes:
+      - ./.local/chat:/data
+      - ${PAYLOOM_CONFIG:-${HOME}/.config/payloom}/retrieval.env:/run/secrets/retrieval.env:ro
+      - ${PAYLOOM_CONFIG:-${HOME}/.config/payloom}/wallet:/run/secrets/wallet:ro
+      - ${OCI_CLI_CONFIG_FILE:-${HOME}/.oci/config}:/run/secrets/oci-config:ro
+      - ${PAYLOOM_OCI_KEY_FILE:?Set the path to the OCI profile key}:/run/secrets/oci-key:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client as h; c=h.HTTPConnection('127.0.0.1',8000,timeout=3); c.request('GET','/api/v1/rooms'); assert c.getresponse().status==200"]
+      interval: 10s
+      timeout: 5s
+      start_period: 45s
+  ui:
+    build:
+      context: UI
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PAYLOOM_PORT:-8080}:8080"

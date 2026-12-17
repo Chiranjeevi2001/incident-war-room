@@ -65,7 +65,7 @@ export function Answer({ turn, inspect }: { turn: Turn; inspect: Inspect }) {
   );
 }
 
-function Activity({ turn }: { turn: Turn }) {
+export function Activity({ turn }: { turn: Turn }) {
   const active = running(turn);
   const [expanded, setExpanded] = useState<boolean | null>(null);
   const [now, setNow] = useState(() => Date.now());

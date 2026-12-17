@@ -341,6 +341,18 @@ class AssessmentTests(unittest.TestCase):
         captured["invent"]=True
         with self.assertRaises(RetrievalError):ai.assess(request(),[group],[],Coverage(status="unknown"))
 
+    def test_impact_plan_accepts_one_fence_and_rejects_untrusted_parameters(self):
+        ai = OCIModels(None, "compartment", "us-ashburn-1")
+        good = '{"measure":"sign_ins","focus":"overview"}'
+        with patch.object(ai, "_chat") as chat:
+            chat.return_value = "```json\n" + good + "\n```"
+            self.assertEqual(ai.plan_impact("How big?", {"merchant_unauthorized"}), ("sign_ins", "overview"))
+            for bad in [good + " prose", good.replace("sign_ins", "arbitrary"),
+                        good.replace("}", ',"count":900}'), "[]"]:
+                chat.return_value = bad
+                with self.assertRaises(RetrievalError):
+                    ai.plan_impact("How big?", {"merchant_unauthorized"})
+
     def test_json_fence_and_schema_validation(self):
         valid={"candidates":[],"unknowns":["No impact"],"follow_up":None}
         self.assertEqual(parse_assessment("```json\n"+json.dumps(valid)+"\n```").unknowns,["No impact"])

@@ -3,12 +3,21 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="theme-color" content="#132b29" />
-    <title>PayLoom · War rooms</title>
+    <meta name="theme-color" content="#191919" />
+    <title>PayLoom · Incident chat</title>
+    <script>
+      try {
+        document.documentElement.dataset.theme =
+          localStorage.getItem("payloom.theme") ||
+          (matchMedia("(prefers-color-scheme: dark)").matches
+            ? "dark"
+            : "light");
+      } catch {}
+    </script>
     <link rel="stylesheet" href="/app.css" />
   </head>
   <body>
     <div id="root"></div>
-    <script defer src="/app.js"></script>
+    <script type="module" src="/app.js"></script>
   </body>
 </html>

@@ -1,0 +1,8 @@
+**
+!package*.json
+!src/
+!src/**
+!*.html
+!tsconfig.json
+!build.mjs
+!nginx.conf

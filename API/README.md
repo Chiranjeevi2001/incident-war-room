@@ -49,9 +49,11 @@ The default evidence source is a small redacted INC-001 excerpt included for the
 
 ### Use the team retrieval and model pipeline
 
-The snapshot is the default local review mode. To bind the room to an existing Oracle READY pilot, install the dependencies in `RAG/retrieval/requirements.txt` and set `PAYLOOM_TEAM_DATASET_ID` in the server environment. Use `PAYLOOM_ENV_FILE` for the private retrieval configuration. The application's room, service and time scope is fixed server-side. See the retrieval guide for read-only database access and OCI GenAI configuration. [Team retrieval setup](../RAG/retrieval/README.md)
+The snapshot is the default local review mode. To bind the room to an existing Oracle READY pilot, install the dependencies in `RAG/retrieval/requirements.txt` and set `PAYLOOM_TEAM_DATASET_ID` in the server environment. Use `PAYLOOM_ENV_FILE` for the private retrieval configuration. The server pins the dataset and allowed services. A continuous 48-hour snapshot lets the Commander choose a window of up to six hours. Dates default to the last imported IST day. See the retrieval guide for read-only database access and OCI GenAI configuration. [Team retrieval setup](../RAG/retrieval/README.md)
 
-In this mode Auto and **OCI · Gemini 2.5 Flash** use the team's existing Cohere embedding, Oracle search, Cohere reranking, Gemini assessment and timeline resolution. The cited assessment supplies the response in the same turn. The model duration measures the assessment call. End-to-end time includes retrieval and citation resolution. Each conversation is pinned to its evidence source.
+In this mode Auto and **OCI · Gemini 2.5 Flash** use Cohere embedding, Oracle search, Cohere reranking, Gemini assessment and timeline resolution for overnight failure investigations. When the model cites pool exhaustion, the Commander checks earlier settings and verifies a matching limit and failed trace. For certificate, ledger and saturation questions the API checks structured events directly in Oracle. Ledger counts use distinct payment IDs in the window. If OCI times out or is unavailable during a payment investigation, the Commander checks Oracle for a matching pool reduction, exhaustion, fraud timeout and gateway 504. It re-reads the trace before recommending a rollback. This path labels the service interruption and the use of direct Oracle evidence. Invalid model citations still stop the investigation. The model duration measures the assessment or planning call. End-to-end time includes retrieval and citation resolution. Each conversation is pinned to its evidence source.
+
+On the two-day dataset, impact follow-ups use the last investigation even after a runbook review. Gemini chooses a measurement from the incident’s event types. The server checks that choice and queries Oracle in the approved window. Sign-in failures count distinct request traces linking an expired certificate, a TLS failure and an HTTP 401. Several attempts may belong to one merchant. Other measurements cover ledger retries, checkout latency and payment rates. If Gemini is unavailable and only one measurement applies, the answer is labeled **Oracle · direct evidence**.
 
 ### Private Gemini fixture review
 
@@ -68,7 +70,12 @@ SQLite binds a session to its browser owner, room and dataset. Startup migrates 
 | GET | `/api/v1/rooms/{room}/sessions?offset=0&limit=40` | Browse the current owner's session titles and latest status |
 | GET | `/api/v1/sessions/{sid}` | Restore the ordered transcript and the selected trace |
 | PUT / DELETE | `/api/v1/sessions/{sid}/focus` | Pin an existing source using its turn ID and immutable event ID, or clear the pin |
+| POST | `/api/v1/sessions/{sid}/turns/{tid}/decision` | Record an engineer review and create an immutable report version |
 | GET | `/api/v1/sessions/{sid}/reports` | List saved versions |
 | GET | `/api/v1/sessions/{sid}/reports/{version}` | Read that version's turns, evidence and recorded decision |
 
 The CLI serves the compiled `UI/dist` by default. Set `PAYLOOM_UI_DIR` to use a separate local bundle when reviewing alongside an older server.
+
+### Reviewing a session recommendation
+
+A completed investigation can include a `proposal` with its catalog ID, service, title, reason, risk and allowed options. Post JSON such as `{"action":"approve","runbook_id":"RB-15","confirmation":"RB-15"}` to the decision endpoint. Use `reject` with the recommended ID or `swap` with an alternative. Approving a high-risk choice requires its exact ID in `confirmation`. The server validates the stored options against the current catalog. Reviews are scoped to the browser owner and source turn. An identical retry returns the original decision. A conflicting or superseded review returns HTTP 409. The session API records decisions only. It has no remediation execution tools.

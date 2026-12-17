@@ -1,114 +1,141 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { IncidentSidebar, type SessionSummary } from "./IncidentSidebar";
-import { AgentsGuide } from "./AgentsGuide";
-import { SessionWorkspace } from "./SessionWorkspace";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   api,
   errorMessage,
   readRoute,
+  roomId,
   sessionPath,
   type Profile,
   type Room,
-  type SessionView,
 } from "./sessionNavigation";
-import "./style.css";
-import "./sidebar.css";
-import "./sessionReport.css";
-import "./workspace.css";
+import type { SessionSummary } from "./IncidentSidebar";
+import { running } from "./InvestigationTurn";
+import { ChatTurn, type Result, type Citation } from "./ChatEvidence";
+import { Icon, Mark } from "./Visuals";
+import { Modal, SourceDetails } from "./Dialogs";
+import { Composer } from "./Composer";
+import { Report } from "./Report";
+import "./chat.css";
 
-const pageSize = 40;
-type SessionPage = { sessions: SessionSummary[]; has_more: boolean };
+type Session = {
+  id: string;
+  turns: Result[];
+  room?: Room;
+  focus: { trace_id: string } | null;
+};
+const historyPath = "rooms/" + roomId + "/sessions";
+const navigate = (sid = "", report = false, version?: number) => {
+  location.hash = sid
+    ? sessionPath(sid, report ? "report" : "chat", version)
+    : "chat";
+};
+const today = (stamp: string | null) =>
+  stamp && new Date(stamp).toDateString() === new Date().toDateString();
 
 function App() {
-  const [room, setRoom] = useState<Room>();
+  const [route, setRoute] = useState(readRoute);
+  const sid = route.sid;
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [defaultRoom, setRoom] = useState<Room>();
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [model, setModel] = useState("");
-  const [route, setRoute] = useState(readRoute);
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [resumeSession, setResumeSession] = useState<SessionSummary | null>(null);
-  const [activeSummary, setActiveSummary] = useState<SessionSummary | null>(
-    null,
-  );
-  const [hasMore, setHasMore] = useState(false);
-  const [pageCount, setPageCount] = useState(1);
-  const [listRevision, setListRevision] = useState(0);
+  const [session, setSession] = useState<Session>();
+  const [sending, setSending] = useState(false);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
-  const [listError, setListError] = useState("");
-  const [creating, setCreating] = useState(false);
-  const [collapsed, setCollapsed] = useState(() => {
-    try {
-      const value = sessionStorage.getItem("payloom.sidebar.collapsed");
-      if (value !== null) return value === "true";
-    } catch {
-      /* Use the viewport default. */
-    }
-    return window.matchMedia("(max-width:720px)").matches;
-  });
-  const channel = useRef<BroadcastChannel | null>(null);
-  const { view, sid } = route;
-  const onLanding = view === "rooms";
-  const select = (id: string, to: SessionView, version?: number) => {
-    setError("");
-    location.hash = sessionPath(id, to, version);
-  };
-  const refreshList = useCallback(() => {
-    setListRevision((n) => n + 1);
-    channel.current?.postMessage("refresh");
-  }, []);
-  const unavailable = useCallback(
-    (id: string) => {
-      // A stale request for the previous session must not change the current screen.
-      if (readRoute().sid !== id) return;
-      setActiveSummary(null);
-      setResumeSession((s) => s?.id === id ? null : s);
-      setSessions((rows) => rows.filter((s) => s.id !== id));
-      setError(
-        "This session is unavailable for the current browser or dataset.",
-      );
-      location.hash = "rooms";
-      refreshList();
-    },
-    [refreshList],
+  const [panel, setPanel] = useState("");
+  const [query, setQuery] = useState("");
+  const [source, inspect] = useState<Citation>();
+  const [drawer, setDrawer] = useState(false);
+  const [folded, setFolded] = useState(false);
+  const [dark, setDark] = useState(
+    document.documentElement.dataset.theme === "dark",
   );
+  const [revision, setRevision] = useState(0);
+  const [listRevision, setListRevision] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const feed = useRef<HTMLDivElement>(null);
+  const attempt = useRef<{ sid: string; body: string; key: string }>();
+  const active = session?.id === sid ? session : undefined;
+  const room = active?.room ?? defaultRoom;
+  const turns = active?.turns || [];
+  const last = turns[turns.length - 1];
+  const latestFinding = [...turns].reverse().find(t => t.hypotheses?.length);
+  const reviews = new Map(turns.filter(t => t.review).map(t => [t.review!.turn_id, t.review]));
+  const title = turns[0]?.question || "New chat";
+  const hasEvidence = turns.some(
+    (t) => t.status === "completed" && t.timeline.length,
+  );
+  const disabled =
+    !room || !model || sending || saving || running(last) || !!(sid && !active);
+  const refresh = () => setRevision((n) => n + 1);
+  const close = () => {
+    setPanel("");
+    inspect(undefined);
+    setDrawer(false);
+  };
+  const open = (id = "", report = false) => {
+    close();
+    navigate(id, report);
+  };
+  function show(p: string) {
+    close();
+    setQuery("");
+    setPanel(p);
+  }
 
   useEffect(() => {
     const change = () => {
-      const next = readRoute();
-      if (next.view !== "rooms") setResumeSession(null);
-      setRoute(next);
+      close();
+      setError("");
+      setRoute(readRoute());
     };
-    const sync = () => setListRevision((n) => n + 1);
+    const search = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "k" &&
+        !document.querySelector("dialog[open]")
+      ) {
+        e.preventDefault();
+        show("search");
+      }
+      if (e.key === "Escape") setDrawer(false);
+    };
+    const sync = () => {
+      refresh();
+      setListRevision((n) => n + 1);
+    };
     window.addEventListener("hashchange", change);
+    window.addEventListener("keydown", search);
     window.addEventListener("focus", sync);
-    if ("BroadcastChannel" in window) {
-      channel.current = new BroadcastChannel("payloom.history");
-      channel.current.onmessage = () => {
-        sync();
-        window.dispatchEvent(new Event("payloom-history-changed"));
-      };
-    }
     return () => {
       window.removeEventListener("hashchange", change);
+      window.removeEventListener("keydown", search);
       window.removeEventListener("focus", sync);
-      channel.current?.close();
-      channel.current = null;
     };
   }, []);
   useEffect(() => {
     const req = new AbortController();
+    const options = { signal: req.signal };
     Promise.all([
-      api<{ rooms: Room[] }>("rooms", { signal: req.signal }),
-      api<{ profiles: Profile[]; default: string }>("model-profiles", {
-        signal: req.signal,
-      }),
+      api<{ rooms: Room[] }>("rooms", options),
+      api<{ profiles: Profile[]; default: string }>("model-profiles", options),
     ])
-      .then(([r, m]) => {
-        if (!req.signal.aborted) {
-          setRoom(r.rooms[0]);
-          setProfiles(m.profiles);
-          setModel(m.default);
-        }
+      .then(([data, choices]) => {
+        const next = data.rooms.find((r) => r.id === roomId);
+        if (!next) throw Error("Payment room unavailable.");
+        setRoom(next);
+        setProfiles(choices.profiles);
+        let saved = "";
+        try {
+          saved = localStorage.getItem("payloom.model") || "";
+        } catch {}
+        setModel(
+          choices.profiles.some((p) => p.available && p.id === saved)
+            ? saved
+            : choices.default,
+        );
       })
       .catch((e) => {
         if (!req.signal.aborted) setError(errorMessage(e));
@@ -116,206 +143,450 @@ function App() {
     return () => req.abort();
   }, []);
   useEffect(() => {
-    if (!room) return;
     const req = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function load(roomId: string) {
-      const readPage = (offset: number, limit: number) =>
-        api<SessionPage>(
-          `rooms/${roomId}/sessions?offset=${offset}&limit=${limit}`,
-          { signal: req.signal },
-        );
-      const rows = new Map<string, SessionSummary>();
-      let more = false;
+    async function load() {
+      const rows: SessionSummary[] = [];
+      for (;;) {
+        const page = await api<{
+          sessions: SessionSummary[];
+          has_more: boolean;
+        }>(historyPath + "?limit=100&offset=" + rows.length, {
+          signal: req.signal,
+        });
+        rows.push(...page.sessions);
+        if (!page.has_more || !page.sessions.length) break;
+      }
+      if (!req.signal.aborted)
+        setSessions([
+          ...new Map(
+            rows.filter((s) => s.turn_count).map((s) => [s.id, s]),
+          ).values(),
+        ]);
+    }
+    load().catch((e) => {
+      if (!req.signal.aborted) setError(errorMessage(e));
+    });
+    return () => req.abort();
+  }, [listRevision]);
+
+  useEffect(() => {
+    if (!sid) {
+      setSession(undefined);
+      return;
+    }
+    const req = new AbortController();
+    let timer: number | undefined;
+    async function read() {
       try {
-        for (let page = 0; page < pageCount; page++) {
-          const data = await readPage(page * pageSize, pageSize);
-          data.sessions.forEach((s) => rows.set(s.id, s));
-          more = data.has_more;
-          if (!more) break;
-        }
+        const value = await api<Session>("sessions/" + sid, {
+          signal: req.signal,
+        });
         if (req.signal.aborted) return;
-        const list = [...rows.values()];
-        setSessions(list);
-        setHasMore(more);
-        setListError("");
-        if (onLanding) {
-          let previous = list.find((s) => s.turn_count > 0);
-          // A page of recent, empty sessions can hide the last real conversation.
-          let offset = pageCount * pageSize;
-          while (!previous && more) {
-            const data = await readPage(offset, 100);
-            previous = data.sessions.find((s) => s.turn_count > 0);
-            more = data.has_more && data.sessions.length > 0;
-            offset += data.sessions.length;
-          }
-          if (req.signal.aborted) return;
-          setResumeSession(previous ?? null);
-        }
-        if (list.some((s) => s.status === "running" || s.status === "queued"))
-          timer = setTimeout(() => void load(roomId), 1800);
+        setSession(value);
+        if (running(value.turns[value.turns.length - 1]))
+          timer = window.setTimeout(read, 750);
       } catch (e) {
-        if (!req.signal.aborted) setListError(errorMessage(e));
+        if (!req.signal.aborted) setError(errorMessage(e));
       }
     }
-    void load(room.id);
+    read();
     return () => {
       req.abort();
       clearTimeout(timer);
     };
-  }, [room, pageCount, listRevision, onLanding]);
+  }, [sid, revision]);
+  useEffect(() => {
+    if (last) setListRevision((n) => n + 1);
+  }, [last?.id, last?.status]);
+  useLayoutEffect(() => {
+    document.title = title + " · PayLoom";
+    const el = feed.current?.lastElementChild;
+    if (el) el.scrollIntoView({ block: "start" });
+  }, [title, last?.id, last?.status]);
+  useLayoutEffect(() => {
+    const rail = document.getElementById("rail")!,
+      main = document.getElementById("room")!;
+    const mq = matchMedia("(max-width:830px)");
+    const sync = () => {
+      main.inert = drawer && mq.matches;
+      rail.inert = !drawer && mq.matches;
+    };
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, [drawer]);
 
-  async function createSession() {
-    if (!room || creating) return;
-    const startHash = location.hash;
-    setCreating(true);
+  async function send(value: string) {
+    const question = value.trim();
+    if (disabled || !question) return;
+    setSending(true);
     setError("");
+    const body = JSON.stringify({ question, model });
+    let id = sid;
     try {
-      const open = () =>
-        api<{ id: string }>(`rooms/${room.id}/sessions`, { method: "POST" });
-      const r = navigator.locks
-        ? await navigator.locks.request("payloom-create-session", open)
-        : await open();
-      refreshList();
-      if (location.hash === startHash) {
-        select(r.id, "chat");
-        if (window.matchMedia("(max-width:720px)").matches) setCollapsed(true);
+      if (!id) {
+        const created = await api<{ id: string }>(historyPath, {
+          method: "POST",
+        });
+        id = created.id;
+        setDrafts((d) => ({ ...d, "": "", [id]: question }));
+        if (!readRoute().sid) navigate(id);
       }
+      if (attempt.current?.sid !== id || attempt.current.body !== body)
+        attempt.current = { sid: id, body, key: crypto.randomUUID() };
+      await api("sessions/" + id + "/turns", {
+        method: "POST",
+        body,
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": attempt.current.key,
+        },
+      });
+      attempt.current = undefined;
+      setDrafts((d) => (d[id]?.trim() === question ? { ...d, [id]: "" } : d));
+      refresh();
+      setListRevision((n) => n + 1);
     } catch (e) {
       setError(errorMessage(e));
+      refresh();
     } finally {
-      setCreating(false);
+      setSending(false);
     }
   }
-  function toggleNavigation() {
-    const next = !collapsed;
-    setCollapsed(next);
+  async function pin(c?: Citation) {
+    if (saving) return;
+    setSaving(true);
     try {
-      sessionStorage.setItem("payloom.sidebar.collapsed", String(next));
-    } catch {
-      /* Use tab memory. */
+      await api(
+        "sessions/" + sid + "/focus",
+        c
+          ? {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                turn_id: c.turn.id,
+                event_id: c.event.event_id,
+              }),
+            }
+          : { method: "DELETE" },
+      );
+      close();
+      refresh();
+      if (route.view === "report") navigate(sid);
+    } finally {
+      setSaving(false);
     }
   }
-  const sidebarRows =
-    activeSummary &&
-    activeSummary.id === sid &&
-    !sessions.some((s) => s.id === sid)
-      ? [activeSummary, ...sessions]
-      : sessions;
+  const theme = (
+    <button
+      type="button"
+      className="icon themeToggle"
+      aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+      onClick={() => {
+        const name = dark ? "light" : "dark";
+        setDark(!dark);
+        document.documentElement.dataset.theme = name;
+        try {
+          localStorage.setItem("payloom.theme", name);
+        } catch {}
+      }}
+    >
+      <Icon name={dark ? "sun" : "moon"} />
+    </button>
+  );
+  const toggle = () =>
+    matchMedia("(max-width:830px)").matches
+      ? setDrawer(!drawer)
+      : setFolded(!folded);
+  const filtered = sessions.filter((s) =>
+    panel === "reports"
+      ? s.latest_report_version
+      : s.title.toLowerCase().includes(query.toLowerCase()),
+  );
   return (
-    <div className={"shell " + (collapsed ? "collapsed" : "")}>
-      <IncidentSidebar
-        room={room}
-        sessions={sidebarRows}
-        selectedId={sid}
-        view={view}
-        collapsed={collapsed}
-        onCollapse={toggleNavigation}
-        onNavigate={(to) => {
-          setError("");
-          location.hash = to;
-        }}
-        onSelect={(id, to) => {
-          setError("");
-          select(id, to);
-        }}
-        onCreate={() => void createSession()}
-        creating={creating}
-        hasMore={hasMore}
-        onMore={() => setPageCount((n) => n + 1)}
-      />
-      <main>
-        <div className="bar">
-          <strong>Incident operations</strong>
-          <span>/</span>
-          {view === "rooms"
-            ? "War rooms"
-            : view === "agents"
-              ? "Agents"
-              : view === "report"
-                ? "Final report"
-                : "Conversation"}
-          <b>PayLoom</b>
-        </div>
-        {error && <div role="alert">{error}</div>}
-        {listError && (
-          <div role="alert">
-            {listError} <button onClick={refreshList}>Reload sessions</button>
+    <div
+      id="layout"
+      className={[
+        !sid && "landing",
+        folded && "folded",
+        drawer && "drawer",
+        hasEvidence && "wideAnswer",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      <aside id="rail" aria-label="Chat sidebar">
+        <div className="brandRow">
+          <div className="brand">
+            <Mark />
+            PayLoom
           </div>
-        )}
-        {view === "rooms" && (
-          <section className="landing">
-            <div className="kicker">INCIDENT OPERATIONS</div>
-            <h1>War rooms</h1>
-            <p className="intro">
-              Open an incident to investigate its timeline and inspect the
-              evidence.
-            </p>
-            {room && (
-              <article className="room">
-                <div className="roomTop">
-                  <span className="tag">{room.id}</span>
-                  <span className="status">● Open</span>
-                </div>
-                <h2>{room.title}</h2>
-                <p>{room.summary}</p>
-                <div className="window">{room.window_label}</div>
-                <div className="services">
-                  {room.services.map((s) => (
-                    <code key={s}>{s}</code>
-                  ))}
-                </div>
-                <footer>
-                  <small>{room.dataset_label}</small>
-                  <div className="session-actions">
+          {theme}
+          <button className="icon" aria-label="Close sidebar" onClick={toggle}>
+            <Icon name="panel" />
+          </button>
+        </div>
+        <nav aria-label="Workspace">
+          <button
+            className="navAction new"
+            onClick={() => {
+              setDrafts((d) => ({ ...d, "": "" }));
+              open();
+            }}
+          >
+            <Icon name="edit" />
+            New chat
+          </button>
+          <button className="navAction" onClick={() => show("search")}>
+            <Icon name="search" />
+            Search chats<kbd>⌘ K</kbd>
+          </button>
+        </nav>
+        <div className="sectionLabel">Sessions</div>
+        <div id="threads" aria-label="Previous sessions">
+          {!sessions.length && (
+            <p className="muted">Your chats will appear here.</p>
+          )}
+          {["Today", "Earlier"].map((name, i) => {
+            const rows = sessions.filter(
+              (s) => !!today(s.updated_at) === (i === 0),
+            );
+            return rows.length ? (
+              <div key={name}>
+                <div className="groupName">{name}</div>
+                {rows.map((s) => (
+                  <div
+                    className={"thread" + (sid === s.id ? " active" : "")}
+                    key={s.id}
+                  >
                     <button
-                      className="primary"
-                      disabled={creating}
-                      onClick={() => void createSession()}
+                      className="threadName"
+                      title={s.title}
+                      aria-current={sid === s.id ? "page" : undefined}
+                      onClick={() => open(s.id)}
                     >
-                      {creating ? "Starting session…" : "Start new session"}
+                      <Icon
+                        name={
+                          /trace|checkout/i.test(s.title)
+                            ? "branch"
+                            : /impact|outage/i.test(s.title)
+                              ? "bars"
+                              : "wave"
+                        }
+                      />
+                      <span>{s.title}</span>
                     </button>
-                    <button
-                      className="resume-session"
-                      disabled={creating || !resumeSession}
-                      title={resumeSession?.title ?? "Available after your first question"}
-                      onClick={() => resumeSession && select(resumeSession.id, "chat")}
-                    >
-                      Resume previous
-                    </button>
+                    {s.latest_report_version && (
+                      <button
+                        className="icon more"
+                        aria-label={"Report for " + s.title}
+                        onClick={() => open(s.id, true)}
+                      >
+                        <Icon name="file" />
+                      </button>
+                    )}
                   </div>
-                </footer>
-                {resumeSession && (
-                  <small className="resume-title">Previous conversation · {resumeSession.title}</small>
+                ))}
+              </div>
+            ) : null;
+          })}
+        </div>
+        <button className="navAction saved" onClick={() => show("reports")}>
+          <Icon name="file" />
+          Incident reports
+        </button>
+      </aside>
+      <button id="scrim" aria-label="Dismiss sidebar" onClick={toggle} />
+      <div id="room">
+        <header className="topbar nav">
+          <button
+            id="toggle"
+            className="icon"
+            aria-label="Open sidebar"
+            onClick={toggle}
+          >
+            <Icon name="panel" />
+          </button>
+          <span className="roomIcon">
+            <Icon name="wave" />
+          </span>
+          <span id="title">{title}</span>
+          <div className="spacer" />
+          {hasEvidence && (
+            <button
+              className="plain"
+              id="reportButton"
+              onClick={() => open(sid, true)}
+            >
+              <Icon name="file" />
+              Report
+            </button>
+          )}
+          {theme}
+        </header>
+        <main>
+          <section
+            className="hero chatScene"
+            aria-label="Incident investigation"
+          >
+            <div id="scroll">
+              <div
+                id="feed"
+                ref={feed}
+                role="log"
+                aria-label="Conversation"
+                aria-live="polite"
+              >
+                {turns.map((turn) => (
+                  <ChatTurn
+                    retry={
+                      turn === last && !disabled
+                        ? () => send(turn.question)
+                        : undefined
+                    }
+                    review={{ sid, disabled, refresh, decision: reviews.get(turn.id), superseded: latestFinding !== turn }}
+                    key={turn.id}
+                    turn={turn}
+                    open={inspect}
+                    scope={() => show("scope")}
+                  />
+                ))}
+                {sid && !turns.length && !error && (
+                  <div className="pending">
+                    {sending
+                      ? "Sending question…"
+                      : active
+                        ? "Ask a question to begin."
+                        : "Opening chat…"}
+                  </div>
                 )}
-              </article>
-            )}
+              </div>
+            </div>
+            <Composer
+              landing={!sid}
+              profiles={profiles}
+              model={model}
+              choose={(m) => {
+                setModel(m);
+                try {
+                  localStorage.setItem("payloom.model", m);
+                } catch {}
+              }}
+              focus={active?.focus?.trace_id}
+              clear={() => pin().catch((e) => setError(errorMessage(e)))}
+              disabled={disabled}
+              send={send}
+              draft={drafts[sid] || ""}
+              edit={(v) => setDrafts((d) => ({ ...d, [sid]: v }))}
+            />
           </section>
-        )}
-        {view === "agents" && (
-          <AgentsGuide
-            room={room}
-            profiles={profiles}
-            recentSession={activeSummary?.turn_count ? activeSummary : sessions.find((s) => s.turn_count > 0)}
-          />
-        )}
-        {room && sid && (view === "chat" || view === "report") && (
-          <SessionWorkspace
-            key={sid}
-            room={room}
+        </main>
+      </div>
+      {error && (
+        <div id="notice" role="alert">
+          {error}{" "}
+          <button
+            className="tiny"
+            onClick={() => {
+              if (!room) location.reload();
+              else {
+                setError("");
+                refresh();
+                setListRevision((n) => n + 1);
+              }
+            }}
+          >
+            Reconnect
+          </button>
+          <button
+            className="icon"
+            aria-label="Dismiss"
+            onClick={() => setError("")}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+      )}
+      {source ? (
+        <SourceDetails
+          source={source}
+          close={() => inspect(undefined)}
+          pin={() => pin(source)}
+        />
+      ) : panel === "scope" && room ? (
+        <Modal title="Payment logs" close={close}>
+          <h3>
+            {room.id} · {room.title}
+          </h3>
+          <p>{room.window_label}</p>
+          <p>{room.dataset_label}</p>
+          <div className="refs">
+            {room.services.map((s) => (
+              <code className="cite" key={s}>
+                {s}
+              </code>
+            ))}
+          </div>
+        </Modal>
+      ) : panel ? (
+        <Modal
+          title={panel === "search" ? "Search chats" : "Incident reports"}
+          close={close}
+        >
+          {panel === "search" && (
+            <>
+              <label htmlFor="query">Search by title</label>
+              <input
+                id="query"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && filtered[0]) open(filtered[0].id);
+                }}
+              />
+            </>
+          )}
+          {filtered.map((s) => (
+            <button
+              className="entry"
+              key={s.id}
+              onClick={() => open(s.id, panel === "reports")}
+            >
+              <Icon name={panel === "reports" ? "file" : "message"} />
+              <span>
+                <b>{s.title}</b>
+                <small>
+                  {panel === "reports"
+                    ? "Version " + s.latest_report_version
+                    : s.turn_count +
+                      (s.turn_count === 1 ? " question" : " questions")}
+                </small>
+              </span>
+              <Icon name="right" />
+            </button>
+          ))}
+          {!filtered.length && (
+            <p className="muted">
+              {panel === "reports"
+                ? "Reports appear after an answer with evidence."
+                : "No matching chats."}
+            </p>
+          )}
+        </Modal>
+      ) : (
+        route.view === "report" &&
+        room && (
+          <Report
+            key={sid + ":" + route.version}
             sid={sid}
-            view={view}
+            room={room}
             version={route.version}
-            profiles={profiles}
-            model={model}
-            onModel={setModel}
-            onReport={(v) => select(sid, "report", v)}
-            onSession={setActiveSummary}
-            onUnavailable={unavailable}
-            refreshList={refreshList}
+            close={() => navigate(sid)}
+            select={(v) => navigate(sid, true, v)}
+            inspect={inspect}
           />
-        )}
-      </main>
+        )
+      )}
     </div>
   );
 }
