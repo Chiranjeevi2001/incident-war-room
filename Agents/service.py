@@ -30,9 +30,14 @@ class Investigator:
         self.policy = policy
         self.guardrails = guardrails
         self.evidence = evidence
+        self._ports = dict(agent=agent,guardrails=guardrails,evidence=evidence,processing=processing,
+                           checkpointer=checkpointer,on_progress=on_progress)
         self.graph = build_graph(agent=agent, guardrails=guardrails, evidence=evidence,
                                  processing=processing, policy=policy, checkpointer=checkpointer,
                                  on_progress=on_progress)
+
+    def for_policy(self, policy):
+        return Investigator(policy=policy, **self._ports)
 
     async def start(self, request: IncidentState, thread_id=None):
         validate_request(request, self.policy)
@@ -48,7 +53,7 @@ class Investigator:
             await self.guardrails.check(answer)
         # Only request fields cross the API trust boundary.
         request = IncidentState(
-            incident_id=request.incident_id, owner_id=self.policy.principal_id,
+            ingestion_triggered=request.ingestion_triggered, incident_id=request.incident_id, owner_id=self.policy.principal_id,
             dataset_id=request.dataset_id, question=request.question,
             prior_questions=request.prior_questions,
             prior_answers=request.prior_answers,

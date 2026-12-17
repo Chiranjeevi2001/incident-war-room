@@ -139,7 +139,7 @@ def client() -> httpx.AsyncClient:
 
 
 def with_browser_link(record: dict[str, Any]) -> dict[str, Any]:
-    return {**record, "payloom_url": f"{ORIGIN}/?{urlencode({'investigation': record['investigation_id']})}"}
+    return {**record, "payloom_url": f"{ORIGIN}/v1.html?{urlencode({'investigation': record['investigation_id']})}"}
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))

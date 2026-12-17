@@ -208,6 +208,26 @@ class OracleStore:
             conn.commit()
             return True
 
+    def case_statuses(self, investigation_ids):
+        binds = {f"id{i}": value for i,value in enumerate(investigation_ids)}
+        if not binds:
+            return {}
+        placeholders = ",".join(":"+key for key in binds)
+        with self.pool.acquire() as conn, conn.cursor() as cur:
+            cur.execute(f"""SELECT i.investigation_id, i.dataset_id, i.status,
+                   SYS_EXTRACT_UTC(i.created_at),
+                   (SELECT MIN(SYS_EXTRACT_UTC(e.created_at)) FROM {self.t('PAYLOOM_API_EVENTS')} e
+                    WHERE e.investigation_id=i.investigation_id AND e.event_type='stage'
+                      AND JSON_VALUE(e.data_json,'$.cited_finding')='true'),
+                   (SELECT MIN(SYS_EXTRACT_UTC(a.created_at)) FROM {self.t('PAYLOOM_API_AUDIT')} a
+                    WHERE a.investigation_id=i.investigation_id AND a.action IN ('remediation_review','report_review'))
+                FROM {self.t('PAYLOOM_API_INVESTIGATIONS')} i
+                WHERE i.investigation_id IN ({placeholders})""", binds)
+            return {
+                case_id: (dataset, status, *(t.replace(tzinfo=timezone.utc).isoformat() if t else None for t in times))
+                for case_id, dataset, status, *times in cur
+            }
+
     def list(self, limit=50):
         with self.pool.acquire() as conn, conn.cursor() as cur:
             cur.execute(f"SELECT investigation_id,dataset_id,thread_id,status,revision,request_json,state_json,pending_json,progress_json,error_code,created_at,updated_at FROM {self.t('PAYLOOM_API_INVESTIGATIONS')} ORDER BY created_at DESC FETCH FIRST :n ROWS ONLY", {"n": limit})

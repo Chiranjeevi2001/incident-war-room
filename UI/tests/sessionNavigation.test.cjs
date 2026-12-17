@@ -12,7 +12,7 @@ const { code } = transformSync(
 const saved = "4c8b1f2e-8e06-40aa-9a62-df782dda5265";
 
 function route(hash) {
-  const context = { module: {}, location: { hash }, sessionStorage: { getItem: () => saved } };
+  const context = { URLSearchParams, module: {}, location: { hash }, sessionStorage: { getItem: () => saved } };
   runInNewContext(code, context);
   return context.module.exports.readRoute();
 }
@@ -28,4 +28,24 @@ test("a saved conversation URL opens exactly that session", () => {
   const result = route(`#/rooms/INC-001/sessions/${id}/conversation`);
   assert.equal(result.view, "chat");
   assert.equal(result.sid, id);
+});
+
+test("a proactive case bookmark restores the exact case separately from manual sessions", () => {
+  const id = "7b".repeat(32);
+  assert.equal(route("#/proactive").view, "proactive");
+  const opened = route("#/proactive/" + id);
+  assert.equal(opened.caseId, id);
+  assert.equal(opened.sid, "");
+  assert.equal(route("#/proactive/../../manual").view, "rooms");
+});
+
+test("proactive sidebar deep links preserve their section and case", () => {
+  for (const tab of ["chats", "review", "reports"]) {
+    const result = route("#/proactive/payments-001?tab=" + tab);
+    assert.equal(result.view, "proactive");
+    assert.equal(result.caseId, "payments-001");
+    assert.equal(result.tab, tab);
+    assert.equal(result.sid, "");
+  }
+  assert.equal(route("#/proactive?tab=unknown").tab, "runs");
 });

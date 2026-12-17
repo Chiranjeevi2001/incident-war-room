@@ -1,6 +1,8 @@
 export type SessionView = "chat" | "report";
 export type Route = {
-  view: SessionView | "rooms" | "agents";
+  view: SessionView | "rooms" | "agents" | "proactive";
+  caseId?: string;
+  tab?: "runs" | "chats" | "review" | "reports";
   sid: string;
   version?: number;
 };
@@ -8,6 +10,12 @@ export const roomId = "INC-001";
 const rooms: Route = { view: "rooms", sid: "" };
 export function readRoute(): Route {
   const hash = location.hash;
+  const proactive = /^#\/proactive(?:\/([a-zA-Z0-9_-]+))?\/?$/.exec(hash.split("?")[0]);
+  if (proactive) {
+    const value = new URLSearchParams(hash.split("?")[1]).get("tab");
+    const tab = value === "chats" || value === "review" || value === "reports" ? value : "runs";
+    return { view: "proactive", sid: "", caseId: proactive[1], tab };
+  }
   if (hash === "#agents") return { view: "agents", sid: "" };
   const parts = hash.slice(1).split("/");
   if (
@@ -34,6 +42,12 @@ export function readRoute(): Route {
 }
 export function sessionPath(sid: string, view: SessionView, version?: number) {
   return `/rooms/${roomId}/sessions/${sid}/${view === "chat" ? "conversation" : "report"}${version ? "/" + version : ""}`;
+}
+export function investigationPath(investigation: string, caseId: string, tab: NonNullable<Route["tab"]>, turnId?: string, report = false) {
+  const params = new URLSearchParams({ investigation, from: "proactive", case: caseId, tab });
+  if (turnId) params.set("turn_id", turnId);
+  if (report) params.set("view", "report");
+  return "./v1.html?" + params;
 }
 export class HttpError extends Error {
   constructor(

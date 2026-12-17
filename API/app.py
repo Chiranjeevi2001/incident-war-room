@@ -29,8 +29,10 @@ from Agents.guardrails import GuardrailRejected, evidence_batches, reject_secret
 from Agents.ports import AccessPolicy
 from Agents.runtime import configured_investigator, pool_options
 from Agents.stage_timing import stage_timings, time_stage
+from RAG.retrieval.models import RetrievalError
 from .monitoring import Monitoring
 from .store import OracleStore, StoreError
+from . import proactive
 
 logger = logging.getLogger("payloom.api")
 STAGES = {"guard":"Validating the request", "commander":"Planning the investigation", "retrieve":"Searching authorized evidence", "rank":"Ranking evidence", "timeline":"Building the incident timeline", "analyst":"Analyzing evidence", "skeptic":"Reviewing findings", "retry":"Planning a follow-up search", "runbook":"Checking applicable runbooks", "review":"Waiting for engineer review", "gap":"Preparing a solution review", "draft":"Requesting runbook publication approval", "scribe":"Preparing the report", "report_review":"Waiting for report review", "clarify":"Waiting for incident details"}
@@ -212,26 +214,14 @@ async def lifespan(app: FastAPI):
     app.state.store, app.state.policy, app.state.tasks = store, policy, {}
     app.state.evidence_pool = evidence_pool
     lock_connection = None
-    worker = None
-    monitoring = None
     try:
         lock_connection = store.acquire_worker_lock()
-        async with configured_investigator(policy=policy, on_progress=lambda node, status, state: progress(app, state.incident_id, node, status)) as investigator:
+        async with configured_investigator(policy=policy, on_progress=lambda node, status, state: progress(app, state.incident_id, node, status, state)) as investigator:
             app.state.investigator = investigator
             app.state.worker_wake = asyncio.Event()
-            monitoring = app.state.monitoring = Monitoring.from_env()
-            worker = asyncio.create_task(queue_worker(app))
-            yield
+            async with investigation_worker(app), proactive.oracle_consumer(app):
+                yield
     finally:
-        if worker:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
-        for task in app.state.tasks.values():
-            task.cancel()
-        if app.state.tasks:
-            await asyncio.gather(*app.state.tasks.values(), return_exceptions=True)
-        if monitoring:
-            await monitoring.close()
         if lock_connection:
             lock_connection.rollback()
             lock_connection.close()
@@ -240,6 +230,11 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="PayLoom Investigation API", version="1.0.0", lifespan=lifespan)
+app.include_router(proactive.router)
+
+
+def case_app(request):
+    return getattr(request.state, "case_app", request.app)
 
 
 def store(request):
@@ -248,10 +243,13 @@ def store(request):
     return request.app.state.store
 
 
-def progress(app, investigation_id, node, status):
+def progress(app, investigation_id, node, status, state=None):
     stage = STAGES.get(node)
     if stage:
         item = {"stage":node, "status":status, "message":stage}
+        if node == "skeptic" and status == "started" and state is not None:
+            if any(h.supporting_event_ids for h in state.hypotheses):
+                item["cited_finding"] = True
         app.state.store.publish_progress(investigation_id, item)
 
 
@@ -263,6 +261,23 @@ async def worker_db_call(fn, *args, **kwargs):
     except asyncio.CancelledError:
         await task
         raise
+
+
+@asynccontextmanager
+async def investigation_worker(app, *, enable_monitoring=True):
+    monitoring = app.state.monitoring = Monitoring.from_env() if enable_monitoring else None
+    worker = asyncio.create_task(queue_worker(app))
+    try:
+        yield
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        active = list(app.state.tasks.values())
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        if monitoring:
+            await monitoring.close()
 
 
 async def queue_worker(app):
@@ -403,6 +418,8 @@ async def run_record(app, investigation_id, recovering=False):
     outcome = None
     kind = "investigation"
     try:
+        if getattr(app.state, "proactive", None):
+            app = await asyncio.to_thread(proactive.runtime_for, app, row["dataset_id"])
         pending = json.loads(row["pending"]) if isinstance(row.get("pending"), str) else row.get("pending")
         if pending:
             kind = "resume"
@@ -521,6 +538,17 @@ async def unexpected_error_handler(request, exc):
 async def request_id(request, call_next):
     request.state.request_id = str(uuid4())
     started = time.monotonic()
+    if request.method not in ("GET","HEAD","OPTIONS"):
+        origin = request.headers.get("origin")
+        if request.headers.get("sec-fetch-site") == "cross-site" or (origin and origin != f"{request.url.scheme}://{request.headers.get('host','')}"):
+            return JSONResponse({"detail":"Same-origin request required"},status_code=403)
+    path = request.url.path.split("/")
+    if path[1:4] == ["api", "v1", "investigations"] and len(path) >= 5 and path[4]:
+        record = await asyncio.to_thread(store(request).get, path[4])
+        scoped = await asyncio.to_thread(visible_case_runtime, request.app, record, {}) if record else None
+        if scoped is None:
+            return JSONResponse({"detail": "Investigation unavailable"}, status_code=404)
+        request.state.case_app = scoped
     response = await call_next(request)
     response.headers["X-Request-ID"] = request.state.request_id
     route = request.scope.get('route')
@@ -580,37 +608,109 @@ def public_record(row):
 
 @app.post("/api/v1/investigations", status_code=202)
 async def create_investigation(body: StartRequest, request: Request, idempotency_key: str = Header(min_length=1, alias="Idempotency-Key")):
-    if body.dataset_id not in request.app.state.policy.dataset_ids:
+    if idempotency_key.startswith("auto:"):
+        raise HTTPException(422, detail="Reserved idempotency key")
+    return await enqueue_start(request.app, body, idempotency_key)
+
+
+async def enqueue_start(app, body, idempotency_key, *, proactive=False):
+    if body.dataset_id not in app.state.policy.dataset_ids:
         raise HTTPException(404, detail={"code":"NOT_FOUND", "message":"Dataset is unavailable"})
-    environment = body.environment or next(iter(request.app.state.policy.environments))
-    if environment not in request.app.state.policy.environments:
+    environment = body.environment or next(iter(app.state.policy.environments))
+    if environment not in app.state.policy.environments:
         raise HTTPException(422, detail={"code":"INVALID_ENVIRONMENT", "message":"Unsupported environment"})
-    if body.service_hint and body.service_hint not in request.app.state.policy.services:
+    if body.service_hint and body.service_hint not in app.state.policy.services:
         raise HTTPException(422, detail={"code":"INVALID_SERVICE", "message":"Service is outside the configured investigation scope"})
-    if body.incident_time and not (request.app.state.policy.permitted_window.start <= body.incident_time < request.app.state.policy.permitted_window.end):
+    if body.incident_time and not (app.state.policy.permitted_window.start <= body.incident_time < app.state.policy.permitted_window.end):
         raise HTTPException(422, detail={"code":"INVALID_TIMESTAMP", "message":"Incident time is outside the READY dataset coverage"})
     payload = body.model_dump(mode="json") | {"environment":environment}
-    st = store(request)
+    if proactive:
+        payload["ingestion_triggered"] = True
+    st = app.state.store
     digest = OracleStore.digest(payload)
-    replay = await asyncio.to_thread(st.lookup_idempotent, request.app.state.policy.principal_id, "create", idempotency_key, digest)
+    replay = await asyncio.to_thread(st.lookup_idempotent, app.state.policy.principal_id, "create", idempotency_key, digest)
     if replay is not None:
         return replay
-    await check_human_text(request, [body.question])
+    await check_human_text_on(app, [body.question])
     inv_id, thread_id = str(uuid4()), str(uuid4())
     result = await asyncio.to_thread(st.create, investigation_id=inv_id, dataset_id=body.dataset_id, thread_id=thread_id,
-        request_payload=payload, principal=request.app.state.policy.principal_id, idem_key=idempotency_key,
+        request_payload=payload, principal=app.state.policy.principal_id, idem_key=idempotency_key,
         body_hash=digest)
     inv_id = result["investigation_id"]
     replay = result.pop("_replay", False)
-    if result.get("status") == "queued" and not replay and hasattr(request.app.state, "worker_wake"):
-        request.app.state.worker_wake.set()
+    if result.get("status") == "queued" and not replay and hasattr(app.state, "worker_wake"):
+        app.state.worker_wake.set()
     return result
+
+
+def _turn_within_policy(row, policy):
+    """Historical reports and follow-ups may have used a wider operator scope."""
+    body = row.get("request") or {}
+    state = row.get("state") or {}
+    if isinstance(body, str):
+        body = json.loads(body)
+    if isinstance(state, str):
+        state = json.loads(state)
+    for source in (body, state):
+        if source.get("environment") and source["environment"] not in policy.environments:
+            return False
+        if source.get("service_hint") and source["service_hint"] not in policy.services:
+            return False
+        if source.get("owner_id") and source["owner_id"] != policy.principal_id:
+            return False
+        if stamp := source.get("incident_time"):
+            stamp = datetime.fromisoformat(stamp)
+            if stamp.utcoffset() is None or not policy.permitted_window.start <= stamp < policy.permitted_window.end:
+                return False
+    plan = state.get("retrieval_plan") or {}
+    if not set(plan.get("services", [])) <= policy.services:
+        return False
+    if bounds := plan.get("window"):
+        window = Window.model_validate(bounds)
+        if window.start < policy.permitted_window.start or window.end > policy.permitted_window.end:
+            return False
+    return True
+
+
+def visible_case_runtime(app, row, scopes):
+    # Resolve each dataset once per list response. A configured default is valid
+    # even with ingestion disabled. Additional snapshots require current feed membership.
+    dataset = row["dataset_id"]
+    if dataset not in scopes:
+        try:
+            scopes[dataset] = proactive.runtime_for(app, dataset)
+        except (LookupError, ValueError):
+            scopes[dataset] = None
+        except RetrievalError as exc:
+            if exc.code != "DATASET_UNAVAILABLE":
+                raise
+            scopes[dataset] = None
+    scoped = scopes[dataset]
+    if scoped is None:
+        return None
+    policy = scoped.state.policy
+    try:
+        if not _turn_within_policy(row, policy):
+            return None
+        body = row.get("request") or {}
+        if isinstance(body, str):
+            body = json.loads(body)
+        if "followup_explicit_time" in body and any(
+            not _turn_within_policy(turn, policy) for turn in app.state.store.turns(row["id"])
+        ):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return scoped
 
 
 @app.get("/api/v1/investigations")
 async def list_investigations(request: Request, limit: int = 50):
-    rows = await asyncio.to_thread(store(request).list, max(1, min(limit, 100)))
-    return {"items":[public_record(row) for row in rows]}
+    def visible_rows():
+        scopes = {}
+        rows = store(request).list(max(1, min(limit, 100)))
+        return [public_record(row) for row in rows if visible_case_runtime(request.app, row, scopes)]
+    return {"items": await asyncio.to_thread(visible_rows)}
 
 
 @app.get("/api/v1/investigations/{investigation_id}")
@@ -623,8 +723,8 @@ async def get_investigation(investigation_id: str, request: Request):
     existing_action = state.get("current_action") or {}
     if row["status"] in INTERRUPT_STATUS.values() and (not existing_action.get("checkpoint_id") or not existing_action.get("interrupt_id") or "resume_marker" not in existing_action):
         try:
-            snapshot = await request.app.state.investigator.graph.aget_state({"configurable":{"thread_id":row["thread_id"]}})
-            action = await capture_action(request.app.state.investigator, row["thread_id"], snapshot)
+            snapshot = await case_app(request).state.investigator.graph.aget_state({"configurable":{"thread_id":row["thread_id"]}})
+            action = await capture_action(case_app(request).state.investigator, row["thread_id"], snapshot)
             if action and graph_status(snapshot) == row["status"]:
                 await asyncio.to_thread(st.restore_action, investigation_id, int(row["revision"]), row["status"], action)
                 row = await asyncio.to_thread(st.get, investigation_id)
@@ -658,7 +758,7 @@ async def create_turn(investigation_id: str, body: FollowupRequest, request: Req
     if not row:
         raise StoreError("NOT_FOUND", "Investigation not found")
     digest = OracleStore.digest(body.model_dump(mode="json"))
-    replay = await asyncio.to_thread(st.lookup_idempotent, request.app.state.policy.principal_id, investigation_id + ':turn', idempotency_key, digest)
+    replay = await asyncio.to_thread(st.lookup_idempotent, case_app(request).state.policy.principal_id, investigation_id + ':turn', idempotency_key, digest)
     if replay is not None:
         return replay
     previous = json.loads(row["request"]) if isinstance(row.get("request"), str) else row.get("request") or {}
@@ -672,15 +772,15 @@ async def create_turn(investigation_id: str, body: FollowupRequest, request: Req
     if target:
         payload['citation_lookup_id'] = target
         payload['citation_lookup_plan'] = state['retrieval_plan']
-    if payload["service_hint"] and payload["service_hint"] not in request.app.state.policy.services:
+    if payload["service_hint"] and payload["service_hint"] not in case_app(request).state.policy.services:
         raise HTTPException(422, detail={"code":"INVALID_SERVICE", "message":"Service is outside the configured investigation scope"})
     if payload["incident_time"]:
         stamp = datetime.fromisoformat(payload["incident_time"])
-        if not request.app.state.policy.permitted_window.start <= stamp < request.app.state.policy.permitted_window.end:
+        if not case_app(request).state.policy.permitted_window.start <= stamp < case_app(request).state.policy.permitted_window.end:
             raise HTTPException(422, detail={"code":"INVALID_TIMESTAMP", "message":"Incident time is outside the READY dataset coverage"})
     await check_human_text(request, [body.question])
     result = await asyncio.to_thread(st.create_turn, investigation_id=investigation_id, request_payload=payload,
-                            principal=request.app.state.policy.principal_id, idem_key=idempotency_key,
+                            principal=case_app(request).state.policy.principal_id, idem_key=idempotency_key,
                             body_hash=digest)
     replay = result.pop("_replay", False)
     if not replay and hasattr(request.app.state, "worker_wake"):
@@ -724,13 +824,13 @@ async def source_evidence(investigation_id: str, event_id: str, request: Request
     try:
         await asyncio.to_thread(st.dataset, row["dataset_id"], os.getenv("PAYLOOM_DB_SCHEMA") or None, pool=request.app.state.evidence_pool)
         plan = Plan.model_validate(state["retrieval_plan"])
-        evidence = await request.app.state.investigator.evidence.resolve(row["dataset_id"], [event_id], plan, request.app.state.policy)
+        evidence = await case_app(request).state.investigator.evidence.resolve(row["dataset_id"], [event_id], plan, case_app(request).state.policy)
         if len(evidence) != 1 or evidence[0].event_id != event_id or evidence[0].dataset_id != row["dataset_id"]:
             raise StoreError("NOT_FOUND", "Evidence is unavailable in the current scope")
-        if evidence[0].service not in request.app.state.policy.services or not plan.window.start <= evidence[0].timestamp < plan.window.end:
+        if evidence[0].service not in case_app(request).state.policy.services or not plan.window.start <= evidence[0].timestamp < plan.window.end:
             raise StoreError("NOT_FOUND", "Evidence is unavailable in the current scope")
         for batch in evidence_batches(evidence):
-            await request.app.state.investigator.guardrails.check(batch)
+            await case_app(request).state.investigator.guardrails.check(batch)
         return {"investigation_id":investigation_id, "item":evidence[0].model_dump(mode="json")}
     except StoreError:
         raise
@@ -756,7 +856,7 @@ async def download_report(investigation_id: str, request: Request, turn_id: str 
 
     st = store(request)
     row = await asyncio.to_thread(st.get, investigation_id)
-    if not row or row['dataset_id'] not in request.app.state.policy.dataset_ids:
+    if not row or row['dataset_id'] not in case_app(request).state.policy.dataset_ids:
         raise StoreError('NOT_FOUND', 'Investigation not found')
     history = await asyncio.to_thread(st.turns, investigation_id)
     eligible = [turn for turn in history if turn['state'].get('report') and turn['state'].get('answer_kind') != 'context'
@@ -767,16 +867,16 @@ async def download_report(investigation_id: str, request: Request, turn_id: str 
     state = turn['state']
     try:
         plan = Plan.model_validate(state['retrieval_plan'])
-        validate_plan(plan, request.app.state.policy)
+        validate_plan(plan, case_app(request).state.policy)
         await asyncio.to_thread(st.dataset, row['dataset_id'], os.getenv('PAYLOOM_DB_SCHEMA') or None, pool=request.app.state.evidence_pool)
         ids = list(dict.fromkeys(event['event_id'] for event in state.get('timeline', [])))
-        events = await request.app.state.investigator.evidence.resolve(row['dataset_id'], ids, plan, request.app.state.policy)
-        if set(ids) != {event.event_id for event in events} or any(event.dataset_id != row['dataset_id'] or event.service not in request.app.state.policy.services or not plan.window.start <= event.timestamp < plan.window.end for event in events):
+        events = await case_app(request).state.investigator.evidence.resolve(row['dataset_id'], ids, plan, case_app(request).state.policy)
+        if set(ids) != {event.event_id for event in events} or any(event.dataset_id != row['dataset_id'] or event.service not in case_app(request).state.policy.services or not plan.window.start <= event.timestamp < plan.window.end for event in events):
             raise ValueError('Report evidence cannot be resolved within scope')
         if not set(state['report'].get('cited_event_ids', [])) <= set(ids):
             raise ValueError('Report citations cannot be resolved')
         for batch in evidence_batches(events):
-            await request.app.state.investigator.guardrails.check(batch)
+            await case_app(request).state.investigator.guardrails.check(batch)
         later = []
         for item in history:
             if item['sequence'] <= turn['sequence']:
@@ -818,11 +918,15 @@ async def events(investigation_id: str, request: Request, last_event_id: str | N
 
 
 async def check_human_text(request, values):
+    await check_human_text_on(case_app(request), values)
+
+
+async def check_human_text_on(app, values):
     try:
         for value in values:
             if isinstance(value, str) and value:
                 reject_secret_exfiltration(value)
-                await request.app.state.investigator.guardrails.check(value)
+                await app.state.investigator.guardrails.check(value)
     except GuardrailRejected:
         raise HTTPException(422, detail={"code":"CONTENT_REJECTED", "message":"This text could not be accepted by the safety checks. Remove sensitive values or rephrase and try again."}) from None
     except Exception as exc:
@@ -846,14 +950,14 @@ async def enqueue_action(request, investigation_id, route, body, answer, idem_ke
     payload = body.model_dump(mode="json")
     digest = OracleStore.digest(payload)
     st = store(request)
-    replay = await asyncio.to_thread(st.lookup_idempotent, request.app.state.policy.principal_id, investigation_id + ':' + route, idem_key, digest)
+    replay = await asyncio.to_thread(st.lookup_idempotent, case_app(request).state.policy.principal_id, investigation_id + ':' + route, idem_key, digest)
     if replay is not None:
         return replay
     values = [answer] if isinstance(answer, str) else [answer.get(k) for k in ("comment", "text", "edited_text", "confirmation_runbook_id")]
     await check_human_text(request, values)
     result = await asyncio.to_thread(st.queue_action, investigation_id=investigation_id,
         expected_revision=body.expected_revision, route=route, answer=answer,
-        principal=request.app.state.policy.principal_id, idem_key=idem_key,
+        principal=case_app(request).state.policy.principal_id, idem_key=idem_key,
         body_hash=digest)
     if result is not None and not result.pop("_replay", False) and hasattr(request.app.state, "worker_wake"):
         request.app.state.worker_wake.set()

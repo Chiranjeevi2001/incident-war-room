@@ -1,0 +1,20 @@
+services:
+  graph:
+    build:
+      context: .
+      dockerfile: API/Dockerfile
+      target: graph
+    user: "${PAYLOOM_UID:-10001}:${PAYLOOM_GID:-10001}"
+    env_file:
+      - ${PAYLOOM_GRAPH_ENV_FILE:?Set the local path of the private graph environment file}
+    environment:
+      PAYLOOM_PROACTIVE_DIR: /data/proactive
+    volumes:
+      - ./.local/proactive:/data
+      - ${PAYLOOM_GRAPH_SECRETS_DIR:?Set the private directory of graph connection material}:/run/payloom:ro
+  ui:
+    depends_on:
+      graph:
+        condition: service_started
+    volumes:
+      - ./UI/proactive-nginx.conf:/etc/nginx/payloom.d/proactive.conf:ro

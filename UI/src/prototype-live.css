@@ -39,3 +39,9 @@
 #layout .answer-lead { display:block; font-size:clamp(21px,1.75vw,26px); line-height:1.28; letter-spacing:-.027em; margin:10px 0 7px; font-weight:550; color:var(--fg); }
 
 .review-card .control[aria-busy="true"] { background: var(--accent); color: var(--accent-ink); opacity: 1; cursor: progress; }
+
+.graphFromInbox {height:100dvh; display:flex; flex-direction:column}
+.graphFromInbox #layout {flex:1; height:auto; min-height:0}
+.graphReturn {display:flex; align-items:center; min-height:44px; flex:none; padding:0 20px; border-bottom:1px solid var(--line); background:var(--paper)}
+.graphReturn a {display:inline-flex; align-items:center; gap:8px; padding:8px 0; color:var(--fg); font-size:14px; font-weight:500; text-decoration:none}
+.graphReturn a:hover {text-decoration:underline}

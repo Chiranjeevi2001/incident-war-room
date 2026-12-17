@@ -12,6 +12,8 @@ import json
 import math
 import re
 
+from RAG.ingestion import proactive_feed
+
 
 # Pilot schema deliberately avoids general-purpose names and never replaces objects.
 TABLES = {
@@ -72,6 +74,9 @@ def ensure_schema(conn):
             cur.execute(f"""CREATE VIEW IF NOT EXISTS PLP1_R_{table} AS
                 SELECT t.* FROM PLP1_{table} t JOIN PLP1_DATASETS d
                   ON t.dataset_id=d.dataset_id WHERE d.state='READY' WITH READ ONLY""")
+
+    if proactive_feed.configured_feed() is not None:
+        proactive_feed.ensure_schema(conn)
 
 
 def utc(value):
@@ -176,6 +181,8 @@ def load_pilot(conn, config, sources, events, chunks):
     import oracledb
     if conn.autocommit:
         raise ValueError("Autocommit must be disabled for atomic dataset publication")
+    feed = proactive_feed.configured_feed()
+    ingested_at = datetime.now(timezone.utc)
     dataset, manifest, srows, erows, crows, links = prepare(config, sources, events, chunks)
     expected = dict(sources=len(srows), events=len(erows), chunks=len(crows), chunk_events=len(links))
     with conn.cursor() as cur:
@@ -226,6 +233,8 @@ def load_pilot(conn, config, sources, events, chunks):
                            WHERE dataset_id=:d AND state='STAGING'""", d=dataset)
             if cur.rowcount != 1:
                 raise ValueError("Pilot publication failed")
+            if feed is not None:
+                proactive_feed.stage_receipt(conn, feed, dataset, manifest, config, srows, erows, ingested_at)
             conn.commit()
             return {"dataset_id": dataset, "reused": False, "state": "READY", **expected}
         except Exception:

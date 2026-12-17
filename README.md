@@ -8,9 +8,27 @@ The generator can generate a local corpus, stream events for a local consumer, l
 
 [Read the end-to-end architecture](ARCHITECTURE.md) for the data pipeline, investigation graph, follow-ups, HTTP APIs, and MCP integration.
 
+The system overview shows where an engineer’s question and a new ingestion-triggered case enter the same investigation workflow. The remaining views cover LangGraph transitions, OCI model bindings, and the rules for opening or reusing a case. The five agent roles run as the graph reaches their nodes. [Open the diagram in Excalidraw](https://excalidraw.com/#json=vepM0jOqCuV7mROluq6d4,vz8jf15q_BKuGCqCigEG9w) · [Editable diagram source](docs/PayLoom.excalidraw)
+
 ## Open the local incident room
 
 Enter INC-001, choose a local chat model, ask about the 2 a.m. payment failures and inspect the source lines in the resulting timeline. The workspace runs on loopback and keeps each browser’s session history on this machine. [Run and review the chat](UI/README.md)
+
+## Proactive Warroom
+
+Choose **Proactive Warroom** to see investigations opened when a log dataset becomes ready. Checkout availability and latency rules open a case with the measurements that triggered it. Open the investigation to follow the cited service timeline and review the proposed runbook. The comparison shows how Oracle One-Class SVM scored the same service windows. Human review and remediation decisions use the existing War Room graph. [Run the local replay or configure the ingestion feed](UI/README.md#proactive-warroom)
+
+### Test the proactive Analyst with OCI Gemini
+
+With an active `PAYLOOM` security-token profile in `us-ashburn-1`, set `OCI_CLI_CONFIG_FILE` to the local OCI config path and `PAYLOOM_COMPARTMENT_OCID` to the authorized inference compartment. Use the project's proactive replay environment. The following command generates the fixed October sample, projects four READY ingestions, and writes one receipt per ingestion to a new directory.
+
+```sh
+python -m evaluation.proactive_evidence --gemini-analyst --out ./.local/gemini-run-01
+```
+
+The rules open the night and sale investigations. Gemini 2.5 Flash receives a short list of synthetic observations at the Analyst node. The local skeptic checks its cited evidence before the human review gate. Quiet and overlapping snapshots exercise case suppression and reuse. Omit `--gemini-analyst` for a deterministic comparison. For a replay with recorded Oracle One-Class SVM scores, pass `--scores` with the matching local score receipt. `--state-dir` retains private graph checkpoints for UI review. The interactive synthetic replay also accepts `--gemini-analyst`.
+
+Invocation uses OCI on-demand inference. The browser and generated files need no Google key. Oracle routes Ashburn Gemini requests to Google in the US. The live-feed graph uses its separately configured managed agent endpoints. [Oracle Gemini routing](https://docs.oracle.com/en-us/iaas/Content/generative-ai/google-gemini-regions.htm)
 
 ## Try a payment trace
 

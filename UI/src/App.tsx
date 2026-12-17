@@ -16,7 +16,11 @@ import { Icon, Mark } from "./Visuals";
 import { Modal, SourceDetails } from "./Dialogs";
 import { Composer } from "./Composer";
 import { Report } from "./Report";
+import { ProactiveInbox } from "./ProactiveInbox";
 import "./chat.css";
+import "./proactive.css";
+import "./workspaceNavigation.css";
+import { ProactiveSidebar } from "./ProactiveSidebar";
 
 type Session = {
   id: string;
@@ -33,22 +37,44 @@ const navigate = (sid = "", report = false, version?: number) => {
 const today = (stamp: string | null) =>
   stamp && new Date(stamp).toDateString() === new Date().toDateString();
 
+function tabValue(key: string) {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
 function App() {
   const [route, setRoute] = useState(readRoute);
   const sid = route.sid;
+  const proactive = route.view === "proactive";
+  const storedRoute = tabValue("payloom.warRoomRoute");
+  const manualHash = useRef(storedRoute?.startsWith("#") ? storedRoute : "#chat");
+  const inboxHash = useRef("#/proactive");
+  if (proactive) inboxHash.current = location.hash;
+  else manualHash.current = location.hash || "#chat";
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [defaultRoom, setRoom] = useState<Room>();
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [model, setModel] = useState("");
   const [session, setSession] = useState<Session>();
   const [sending, setSending] = useState(false);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>(() => {
+    try {
+      const saved = JSON.parse(tabValue("payloom.returnDrafts") || "{}");
+      return saved && typeof saved === "object" && !Array.isArray(saved) &&
+        Object.values(saved).every(value => typeof value === "string") ? saved : {};
+    } catch {
+      return {};
+    }
+  });
   const [error, setError] = useState("");
   const [panel, setPanel] = useState("");
   const [query, setQuery] = useState("");
   const [source, inspect] = useState<Citation>();
   const [drawer, setDrawer] = useState(false);
-  const [folded, setFolded] = useState(false);
+  const [folded, setFolded] = useState(() => tabValue("payloom.sidebar.folded") === "true");
   const [dark, setDark] = useState(
     document.documentElement.dataset.theme === "dark",
   );
@@ -93,6 +119,7 @@ function App() {
     };
     const search = (e: KeyboardEvent) => {
       if (
+        readRoute().view !== "proactive" &&
         (e.ctrlKey || e.metaKey) &&
         e.key.toLowerCase() === "k" &&
         !document.querySelector("dialog[open]")
@@ -116,6 +143,18 @@ function App() {
     };
   }, []);
   useEffect(() => {
+    // Keep an unsent draft within this tab while a case or graph page is open.
+    try {
+      if (proactive) {
+        sessionStorage.setItem("payloom.warRoomRoute", manualHash.current);
+        sessionStorage.setItem("payloom.returnDrafts", JSON.stringify(drafts));
+      } else {
+        sessionStorage.removeItem("payloom.returnDrafts");
+      }
+    } catch {}
+  }, [proactive, drafts]);
+  useEffect(() => {
+    if (proactive) return;
     const req = new AbortController();
     const options = { signal: req.signal };
     Promise.all([
@@ -141,8 +180,9 @@ function App() {
         if (!req.signal.aborted) setError(errorMessage(e));
       });
     return () => req.abort();
-  }, []);
+  }, [proactive]);
   useEffect(() => {
+    if (proactive) return;
     const req = new AbortController();
     async function load() {
       const rows: SessionSummary[] = [];
@@ -167,7 +207,7 @@ function App() {
       if (!req.signal.aborted) setError(errorMessage(e));
     });
     return () => req.abort();
-  }, [listRevision]);
+  }, [listRevision, proactive]);
 
   useEffect(() => {
     if (!sid) {
@@ -199,10 +239,10 @@ function App() {
     if (last) setListRevision((n) => n + 1);
   }, [last?.id, last?.status]);
   useLayoutEffect(() => {
-    document.title = title + " · PayLoom";
+    document.title = (proactive ? "Proactive Warroom" : title) + " · PayLoom";
     const el = feed.current?.lastElementChild;
     if (el) el.scrollIntoView({ block: "start" });
-  }, [title, last?.id, last?.status]);
+  }, [title, last?.id, last?.status, proactive]);
   useLayoutEffect(() => {
     const rail = document.getElementById("rail")!,
       main = document.getElementById("room")!;
@@ -210,11 +250,13 @@ function App() {
     const sync = () => {
       main.inert = drawer && mq.matches;
       rail.inert = !drawer && mq.matches;
+      const modeBar = document.querySelector<HTMLElement>(".modeBar");
+      if (modeBar) modeBar.inert = drawer && mq.matches;
     };
     sync();
     mq.addEventListener("change", sync);
     return () => mq.removeEventListener("change", sync);
-  }, [drawer]);
+  }, [drawer, proactive]);
 
   async function send(value: string) {
     const question = value.trim();
@@ -230,7 +272,7 @@ function App() {
         });
         id = created.id;
         setDrafts((d) => ({ ...d, "": "", [id]: question }));
-        if (!readRoute().sid) navigate(id);
+        if (readRoute().view !== "proactive" && !readRoute().sid) navigate(id);
       }
       if (attempt.current?.sid !== id || attempt.current.body !== body)
         attempt.current = { sid: id, body, key: crypto.randomUUID() };
@@ -296,16 +338,51 @@ function App() {
       <Icon name={dark ? "sun" : "moon"} />
     </button>
   );
-  const toggle = () =>
-    matchMedia("(max-width:830px)").matches
-      ? setDrawer(!drawer)
-      : setFolded(!folded);
+  const toggle = () => {
+    if (matchMedia("(max-width:830px)").matches) {
+      setDrawer(!drawer);
+    } else {
+      setFolded(!folded);
+      try { sessionStorage.setItem("payloom.sidebar.folded", String(!folded)); } catch {}
+    }
+    if (proactive) {
+      requestAnimationFrame(() => {
+        const rail = document.getElementById("rail");
+        const button = rail?.getClientRects().length
+          ? rail.querySelector<HTMLButtonElement>('[aria-label="Close sidebar"]')
+          : document.querySelector<HTMLButtonElement>(".proOpenRail");
+        button?.focus();
+      });
+    }
+  };
   const filtered = sessions.filter((s) =>
     panel === "reports"
       ? s.latest_report_version
       : s.title.toLowerCase().includes(query.toLowerCase()),
   );
-  return (
+  const tab = route.tab || "runs";
+  const modeSwitch = (
+    <div className={"workspaceModes modeBar" + (folded ? " railFolded" : "")}>
+      {proactive && <button className="icon proOpenRail" type="button" aria-label="Open sidebar" aria-controls="rail" onClick={toggle}><Icon name="panel" /></button>}
+      <div className="modeBrand"><Mark />PayLoom</div><span aria-hidden="true">/</span>
+      <label className="modePicker">
+        <select aria-label="Workspace mode" value={proactive ? "proactive" : "war"}
+          onChange={event => { location.hash = event.target.value === "war" ? manualHash.current : inboxHash.current; }}>
+          <option value="war">War Room</option>
+          <option value="proactive">Proactive Warroom</option>
+        </select><Icon name="down"/>
+      </label>
+      {proactive && theme}
+    </div>
+  );
+  return <div className="workspaceShell">{modeSwitch}{proactive ?
+    <ProactiveInbox caseId={route.caseId} tab={tab} renderWorkspace={(navigation, content) => (
+      <div id="layout" className={["proLayout", folded && "folded", drawer && "drawer"].filter(Boolean).join(" ")}>
+        <ProactiveSidebar navigation={navigation} tab={tab} caseId={route.caseId} close={toggle} onNavigate={() => setDrawer(false)} />
+        <button id="scrim" aria-label="Dismiss sidebar" onClick={toggle} />
+        <div id="room">{content}</div>
+      </div>
+    )} /> : (
     <div
       id="layout"
       className={[
@@ -590,6 +667,6 @@ function App() {
         )
       )}
     </div>
-  );
+  )}</div>;
 }
 createRoot(document.getElementById("root")!).render(<App />);
