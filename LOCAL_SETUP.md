@@ -23,6 +23,29 @@ Load the existing environment file into the server process and bind to loopback:
 
 Open `http://127.0.0.1:8000/`. The legacy SQLite demo remains available through its separate `API.local_chat` entry point; see `UI/README.md` for its commands.
 
+## Check LangSmith monitoring
+
+Set `LANGSMITH_API_KEY` and `LANGSMITH_AGENT_ID` in the private `Agents/.env` already loaded by V1. Use `LANGSMITH_AGENT_ENVIRONMENT=local` for the local tracing environment. If the key can access multiple workspaces, set `LANGSMITH_WORKSPACE_ID` to the target workspace. Set `LANGSMITH_ENDPOINT` when using a regional endpoint. The key needs permission to read the agent and runs and to submit traces.
+
+Run `npm run build` from `UI/`, restart the V1 backend, and open **Monitoring** in the top bar. Start an investigation in the browser or through the existing PayLoom MCP, wait for a result or a review prompt, and use **Refresh** to see its run. Select the run to see its stage timings or choose **Failures only**. The panel lists up to 24 recent execution segments in the selected time range. Resuming a paused investigation creates another segment, so time spent waiting for your reply is excluded. New telemetry includes stage names, durations, and outcome labels. Prompts, source records, report text, raw exceptions, and the API key stay out of the trace payload and dashboard response.
+
+## Use PayLoom from Codex
+
+With V1 running, install and register the optional stdio adapter from `incident-war-room`:
+
+```sh
+.venv/bin/python -m pip install -r API/requirements-mcp.txt
+codex mcp add payloom -- "$PWD/.venv/bin/python" "$PWD/API/payloom_mcp.py"
+```
+
+If V1 uses another loopback port, add `--env PAYLOOM_URL=http://127.0.0.1:<port>` before the command separator, replacing `<port>` with your port number. Restart Codex, check that `payloom` is listed, and ask “Use PayLoom MCP to investigate why payments failed around 2 a.m.”
+
+Codex can submit clarifications, review decisions and follow-ups using the same investigation as the browser. Use the link returned in the chat to open its current state in PayLoom on the same machine. To continue in another Codex chat, give it the investigation ID or link. If the other surface already handled a prompt, reload its current state before deciding on the next action.
+
+Codex Code Mode can compose these same MCP tools on supported builds. To try it for one CLI session, launch `codex -c features.code_mode.enabled=true`. For example, ask Codex to compare the statuses of several PayLoom investigation IDs and return a compact summary. The regular investigation workflow uses direct MCP calls by default.
+
+## Verify the local setup
+
 The V1 workspace uses the supplied PayLoom prototype's layout and connects to the investigation API. Saved chats, source details, follow-ups and review decisions come from the configured application schema. The timeline and measurement cards show only records returned by the authorized evidence search. The report dialog can be printed or saved as a PDF using the browser. Rebuild the UI after changing its sources; restart the backend to load Python changes.
 
 For OCI security-token profiles, the backend reads the current token file when signing requests, so an external session refresh can take effect without restarting the backend. If validation reports an authentication failure, check the configured OCI profile and refresh process; the text was not submitted. An unavailable validation service is separate from an investigation finding insufficient evidence.

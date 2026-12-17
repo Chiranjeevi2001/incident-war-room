@@ -21,6 +21,7 @@ from .policy import expand_followup_window, validate_citations, validate_plan, v
 from .guardrails import GuardrailRejected, check_evidence, evidence_batches
 from .runbook_catalog import publish_runbook
 from .processing import broad_incident_question
+from .stage_timing import time_stage
 
 CATALOG = Path(os.getenv("PAYLOOM_RUNBOOK_CATALOG", Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/runbooks.json"))
 SERVICE_MAP = Path(__file__).resolve().parents[1] / "syntheticDataGenerator/data/service_map.json"
@@ -232,7 +233,8 @@ def instrument_node(name, fn, on_progress=None):
             logger.info("investigation id=%s node=%s status=started", getattr(state, 'incident_id', None), name)
             await async_progress("started", state)
             try:
-                result = await fn(state)
+                with time_stage(name):
+                    result = await fn(state)
             except Exception as exc:
                 # LangGraph interrupts are control flow, not failures.
                 from langgraph.errors import GraphInterrupt
@@ -254,7 +256,8 @@ def instrument_node(name, fn, on_progress=None):
         logger.info("investigation node=%s status=started", name)
         progress("started", state)
         try:
-            result = fn(state)
+            with time_stage(name):
+                result = fn(state)
         except Exception as exc:
             from langgraph.errors import GraphInterrupt
             if isinstance(exc, GraphInterrupt):

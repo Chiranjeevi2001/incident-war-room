@@ -12,7 +12,8 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
       res.end('%PDF-1.4\nfixture');
       return;
     }
-    const file = req.url === '/' ? 'v1.html' : path.basename(req.url.split('?')[0]);
+    const pathname = req.url.split('?')[0];
+    const file = pathname === '/' ? 'v1.html' : path.basename(pathname);
     const name = path.join(__dirname, '..', 'dist', file);
     if (!fs.existsSync(name)) { res.writeHead(404); res.end(); return; }
     res.setHeader('Content-Type', file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html');
@@ -32,6 +33,7 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
       }
       window.EventSource = FixtureEventSource;
     });
+    const investigationId = '62e0c233-d2d9-4c2d-a93e-796f2a3629ed';
     let status='completed', action=null, revision=1;
     let turns=[{turn_id:'t1',sequence:1,status:'completed',question:'Why did payments fail?',snapshot:{report:{text:'Fixture finding.',cited_event_ids:['E1']},coverage:{status:'complete'}}}];
     const sent=[], createKeys=[], reads=[];
@@ -42,15 +44,21 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
       if(req.method()==='GET') reads.push(endpoint);
       const send = body => route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(body)});
       if (endpoint === 'investigation-config') return send({dataset_id:'D',services:['payments-svc'],environment:'demo'});
+      if (endpoint === 'monitoring/recent') return send({configured:true,runs:[
+        {id:'mon1',started_at:'2026-12-15T02:05:00Z',kind:'resume',status:'completed',duration_ms:1600,
+          stages:[{name:'scribe',label:'Report drafting',status:'completed',duration_ms:1200}]},
+        {id:'mon2',started_at:'2026-12-15T02:02:00Z',kind:'investigation',status:'failed',duration_ms:730,
+          stages:[{name:'retrieve',label:'Evidence retrieval',status:'failed',duration_ms:680}]},
+      ]});
       if (endpoint === 'investigations' && req.method() === 'POST') {
         createKeys.push(req.headers()['idempotency-key']);
         if (failValidationOnce) {
           failValidationOnce=false;
           return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:{message:'OCI session authentication failed. Your text was not submitted. Refresh the OCI session and try again.'}})});
         }
-        sent.push(req.postDataJSON()); return send({investigation_id:'i'});
+        sent.push(req.postDataJSON()); return send({investigation_id:investigationId});
       }
-      if (endpoint === 'investigations') return send({items:[{investigation_id:'i',question:'Why did payments fail?',status,report:turns[turns.length-1].snapshot.report}]});
+      if (endpoint === 'investigations') return send({items:[{investigation_id:investigationId,question:'Why did payments fail?',status,report:turns[turns.length-1].snapshot.report}]});
       if (endpoint.endsWith('/report.pdf')) return route.continue();
       if (endpoint.endsWith('/events')) return route.fulfill({status:200,contentType:'text/event-stream',body:': heartbeat\n\n'});
       if (endpoint.endsWith('/evidence/E1')) {
@@ -64,17 +72,29 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
         const body=req.postDataJSON(); sent.push(body);
         turns.push({turn_id:'t2',sequence:2,status:'awaiting_remediation_review',question:body.question,snapshot:{coverage:{status:'complete'}}});
         status='awaiting_remediation_review'; action={type:'remediation_review',proposal_id:'p',runbook:{id:'RB-15',risk:'high'}}; revision++;
-        return send({investigation_id:'i'});
+        return send({investigation_id:investigationId});
       }
       if (endpoint.endsWith('/turns')) return send({items:turns});
-      if (endpoint.endsWith('/remediation-reviews')) { sent.push(req.postDataJSON()); await new Promise(resolve=>{releaseReview=resolve}); status='completed'; action=null; turns[1].status='completed'; turns[1].snapshot.report={text:'The selected ledger records are insufficient to establish missing entries.'}; return send({investigation_id:'i'}); }
+      if (endpoint.endsWith('/remediation-reviews')) { sent.push(req.postDataJSON()); await new Promise(resolve=>{releaseReview=resolve}); status='completed'; action=null; turns[1].status='completed'; turns[1].snapshot.report={text:'The selected ledger records are insufficient to establish missing entries.'}; return send({investigation_id:investigationId}); }
       if (['clarifications','solutions','runbook-publications','report-reviews','report-confirmations','followup-decisions'].some(name => endpoint.endsWith('/'+name))) {
-        sent.push(req.postDataJSON()); status='completed'; action=null; return send({investigation_id:'i'});
+        assert.equal(endpoint.split('/')[1], investigationId);
+        sent.push(req.postDataJSON()); status='completed'; action=null; return send({investigation_id:investigationId});
       }
-      if (endpoint === 'investigations/i') return send({investigation_id:'i',question:'Why did payments fail?',status,revision,current_action:action,report:turns[turns.length-1].snapshot.report});
+      if (endpoint === `investigations/${investigationId}`) return send({investigation_id:investigationId,question:'Why did payments fail?',status,revision,current_action:action,report:turns[turns.length-1].snapshot.report});
       return route.fulfill({status:404,body:'{}'});
     });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.getByRole('button',{name:'Monitoring',exact:true}).click();
+    const monitor = page.getByRole('dialog',{name:'Monitoring'});
+    await monitor.getByText('Report drafting').waitFor();
+    await monitor.getByRole('button',{name:'Failures only'}).click();
+    await monitor.getByText('Evidence retrieval').waitFor();
+    assert.equal(await monitor.getByText('680 ms',{exact:true}).isVisible(),true);
+    const monitoringReload = page.waitForRequest(req => req.url().includes('/monitoring/recent?hours=168'));
+    await monitor.getByLabel('Monitoring time range').selectOption('168');
+    await monitoringReload;
+    await monitor.getByText('Evidence retrieval').waitFor();
+    await monitor.getByRole('button',{name:'Close',exact:true}).click();
     await page.getByLabel('Incident question').fill('Why did payments fail?');
     await page.getByRole('button',{name:'Send'}).click();
     await page.getByRole('alert').getByText(/OCI session authentication failed/).waitFor();
@@ -133,6 +153,9 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
     await page.getByText('The selected ledger records are insufficient to establish missing entries.').waitFor();
     assert.equal(sent[1].question,'Did the ledger miss entries?');
     assert.equal(sent[2].confirmation_runbook_id,'RB-15');
+    await page.evaluate(() => localStorage.setItem('payloom.v1.selected', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'));
+    await page.goto(`http://127.0.0.1:${server.address().port}/?investigation=${investigationId}`);
+    await page.getByText('The selected ledger records are insufficient to establish missing entries.').waitFor();
     const cases = [
       [{type:'followup_consent',question:'Run another investigation?'}, 'Yes', 'yes', 'decision', 'Investigate further?'],
       [{type:'followup_consent',question:'Run another investigation?'}, 'No', 'no', 'decision', 'Investigate further?'],
@@ -155,6 +178,7 @@ test('workspace creates, restores, follows up and reviews a high-risk proposal',
     await page.getByRole('button',{name:'Open sidebar'}).click();
     await page.getByRole('button',{name:'New chat'}).click();
     await page.getByRole('heading',{name:'What are we investigating?'}).waitFor();
+    assert.equal(new URL(page.url()).searchParams.has('investigation'), false);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
     await page.getByRole('button',{name:'Switch to dark mode'}).last().click();
     assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
