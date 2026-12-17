@@ -28,3 +28,9 @@
 !RAG/ingestion/pilot/pilot_db.py
 
 !syntheticDataGenerator/data/runbooks.json
+
+!Agents/
+!Agents/*.py
+!Agents/requirements.txt
+!RAG/ingestion/proactive_feed.py
+!RAG/ingestion/proactive_shadow.py

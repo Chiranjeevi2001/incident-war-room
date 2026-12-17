@@ -34,20 +34,25 @@ def parse_citations(choice, candidates):
     return result
 
 
+def ashburn_session_client(config_path, profile):
+    import oci
+    config = oci.config.from_file(str(Path(config_path).expanduser()), profile)
+    if config["region"] != REGION:
+        raise ValueError("This fixture review requires the Ashburn profile.")
+    config["log_requests"] = False
+    token = Path(config["security_token_file"]).expanduser().read_text().strip()
+    key = oci.signer.load_private_key_from_file(config["key_file"])
+    return oci.generative_ai_inference.GenerativeAiInferenceClient(
+        config, signer=oci.auth.signers.SecurityTokenSigner(token, key),
+        service_endpoint=f"https://inference.generativeai.{REGION}.oci.oraclecloud.com",
+        retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(5, 55),
+    )
+
+
 class FixtureGemini:
     def __init__(self):
-        import oci
-        config = oci.config.from_file(os.environ["OCI_CLI_CONFIG_FILE"], os.environ["OCI_PROFILE"])
-        if config["region"] != REGION:
-            raise ValueError("This fixture review requires the Ashburn profile.")
-        token = Path(config["security_token_file"]).expanduser().read_text().strip()
-        key = oci.signer.load_private_key_from_file(config["key_file"])
+        self.client = ashburn_session_client(os.environ["OCI_CLI_CONFIG_FILE"], os.environ["OCI_PROFILE"])
         self.compartment = os.environ["PAYLOOM_COMPARTMENT_OCID"]
-        self.client = oci.generative_ai_inference.GenerativeAiInferenceClient(
-            config, signer=oci.auth.signers.SecurityTokenSigner(token, key),
-            service_endpoint=f"https://inference.generativeai.{REGION}.oci.oraclecloud.com",
-            retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(5, 55),
-        )
 
     def generate(self, question, events):
         import oci

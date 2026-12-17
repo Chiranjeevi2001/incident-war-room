@@ -1,0 +1,40 @@
+.workspaceModes.modeBar { flex:none; gap:8px; }
+.modeBrand,.modePicker { display:flex; align-items:center; }
+.modeBrand { gap:5px; font-weight:600; letter-spacing:-.035em; }
+.modeBrand .emblem { height:21px; width:21px; }
+.modeBar > span { color:var(--dim); }
+.modePicker { position:relative; }
+.modePicker select { appearance:none; border:0; border-radius:7px; background:transparent; padding:7px 24px 7px 7px; font:inherit; font-weight:500; color:var(--fg); cursor:pointer; }
+.modePicker select:hover { background:var(--soft); }
+.modePicker option { color:var(--fg); background:var(--paper); }
+.modePicker .ico { position:absolute; right:6px; pointer-events:none; width:13px; height:13px; }
+.modeBar .themeToggle { margin-inline-start:auto; }
+.modeBar .proOpenRail { display:none; }
+.modeBar.railFolded .proOpenRail { display:inline-flex; }
+.proRailHeader { height:62px; padding-inline:10px 2px; font-size:14px; font-weight:550; color:var(--dim); }
+#rail .proRailNav { gap:16px; padding:2px 0 24px; overflow-y:auto; min-height:0; scrollbar-width:thin; }
+.proNavHeading { display:flex; align-items:center; border-radius:9px; }
+.proNavHeading.selected { background:var(--press); }
+.proSectionLink,.proRailRows a { text-decoration:none; color:var(--fg); }
+.proSectionLink { padding:8px 10px; min-height:40px; flex:1; display:flex; align-items:center; gap:9px; border-radius:8px; font-size:15px; font-weight:550; }
+.proSectionLink:hover,.proRailRows a:hover { background:var(--soft); }
+.proSectionLink small { margin-left:auto; background:var(--wash); color:var(--accent-text); padding:0 7px; border-radius:10px; font-size:12px; }
+.proNavHeading .proSectionToggle { margin-right:3px; width:31px; height:31px; }
+.proSectionToggle .ico { width:14px; height:14px; }
+.proRailRows { list-style:none; margin:2px 0 0 18px; padding:0 0 0 10px; border-left:1px solid var(--line); }
+.proRailRows a { display:block; padding:7px 9px; font-size:14px; line-height:1.4; color:var(--dim); border-radius:7px; }
+.proRailRows a span { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.proRailRows a[aria-current] { background:var(--bubble,var(--press)); color:var(--fg); }
+.proLayout .proContent { width:100%; padding-top:clamp(24px,4vw,56px); }
+@media(max-width:830px) {
+  .modeBar .proOpenRail { display:inline-flex; }
+  .workspaceModes.modeBar { padding:6px 10px; gap:5px; }
+  .proRailRows a { min-height:42px; display:flex; align-items:center; }
+}
+
+.proMoreRows { padding:6px 9px; color:var(--dim); font-size:13px; border-radius:7px; }
+.proMoreRows:hover { background:var(--soft); }
+
+@media(min-width:831px) {
+  .graphFromInbox #layout:not(.folded) .topbar .themeToggle { display:inline-flex; }
+}

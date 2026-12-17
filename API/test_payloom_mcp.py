@@ -85,7 +85,7 @@ def test_investigation_continues_using_the_same_api_revision():
 
             request_id = str(uuid4())
             started = await call("investigate_issue", {"issue": {"question": "Why did payments fail?"}, "request_id": request_id})
-            assert started["payloom_url"] == f"{origin}/?investigation={investigation_id}"
+            assert started["payloom_url"] == f"{origin}/v1.html?investigation={investigation_id}"
             assert calls[0] == ("/api/v1/investigations", {"dataset_id": "fixture", "question": "Why did payments fail?"}, request_id)
 
             current = await call("get_investigation", {"investigation_id": investigation_id, "wait_seconds": 5})
