@@ -31,6 +31,7 @@ await build({
   jsx: "automatic",
 });
 await copyFile("v1.html", "dist/v1.html");
+await copyFile("src/assets/payloom-svm.png", "dist/payloom-svm.png");
 
 await copyFile(
   "node_modules/pdfjs-dist/build/pdf.worker.min.mjs",

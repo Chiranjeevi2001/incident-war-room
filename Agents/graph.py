@@ -440,9 +440,15 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
             result.plan = result.plan.model_copy(update={'services': services, 'search_query': query})
         if broad_incident_question(state.question) and not state.service_hint:
             result.plan.services = sorted(permitted_map["services"])
+        scope_warnings = []
         if state.investigation_round == 0:
-            result.plan.window = Window(start=resolved_time - timedelta(minutes=15),
-                                        end=resolved_time + timedelta(minutes=15))
+            start, end = resolved_time - timedelta(minutes=15), resolved_time + timedelta(minutes=15)
+            if state.ingestion_triggered:
+                available = policy.permitted_window
+                if start < available.start or end > available.end:
+                    scope_warnings.append("The published snapshot covers only part of the requested investigation window.")
+                    start, end = max(start, available.start), min(end, available.end)
+            result.plan.window = Window(start=start, end=end)
         validate_plan(result.plan, policy)
         if state.investigation_round and state.retrieval_plan:
             prior_window = state.retrieval_plan.window
@@ -453,7 +459,10 @@ def build_graph(*, agent, guardrails, evidence, processing, policy, checkpointer
             if truncated:
                 return {"incident_time": resolved_time, "retrieval_plan": result.plan, "status": "investigating",
                         "retrieval_warnings":list(dict.fromkeys([*state.retrieval_warnings, 'Proposed search expansion exceeded the six-hour limit and was narrowed around the previous scope.']))}
-        return {"incident_time": resolved_time, "retrieval_plan": result.plan, "status": "investigating"}
+        update = {"incident_time": resolved_time, "retrieval_plan": result.plan, "status": "investigating"}
+        if scope_warnings:
+            update["retrieval_warnings"] = list(dict.fromkeys([*state.retrieval_warnings, *scope_warnings]))
+        return update
 
     async def clarify(state):
         answer = interrupt({"type": "clarification", "question": state.clarification_question})

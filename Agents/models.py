@@ -144,6 +144,7 @@ class PriorDecision(BaseModel):
 
 
 class IncidentState(BaseModel):
+    ingestion_triggered: bool = False
     incident_id: str
     owner_id: str
     dataset_id: str

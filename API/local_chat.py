@@ -204,6 +204,12 @@ def create_app(*, data_dir=None, evidence=None, ui_dir=None, team=None, gemini_f
         return {"rooms":[dict(id=ROOM,title="Night payment failures",summary="Investigate the 2 a.m. checkout failures across the PayLoom payment path.",
                               status="Open",dataset_label=evidence.label,window_label="15 Dec 2026 · 01:45–02:15 IST",services=(team or evidence).services)]}
 
+    @app.get("/api/v1/proactive")
+    def proactive_disabled():
+        # The proactive Compose overlay routes this endpoint to the investigation service.
+        return dict(available=False, mode="disabled", cases=[], windows=[], window_total=0,
+                    rules_flagged=0, shadow_flagged=0)
+
     @app.get("/api/v1/rooms")
     def rooms():
         return room_info(team)

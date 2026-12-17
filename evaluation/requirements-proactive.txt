@@ -1,0 +1,3 @@
+-r ../Agents/requirements.txt
+aiosqlite>=0.20,<1
+langgraph-checkpoint-sqlite>=3.2,<4

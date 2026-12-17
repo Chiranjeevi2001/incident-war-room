@@ -1,0 +1,37 @@
+.proWorkspaceContent { padding-top: clamp(24px, 5vh, 48px); }
+.proWorkspaceContent .proTitle { margin-bottom: 12px; }
+.proWorkspaceContent .proIntro { margin-bottom: 18px; }
+.proRun + .proRun { border-top: 1px solid var(--line); }
+.proContent .proRunButton { width: 100%; text-align: left; color: var(--fg); font: inherit; }
+.proRunBody { border-top: 1px solid var(--line); background: var(--paper); padding: 4px 16px 12px; }
+.proRunBody .caseRow { margin: 6px 0; }
+.proRunMeta { margin: 5px 0 3px 14px; }
+.proDetector { margin-top: 32px; }
+.proDetector .comparison { margin-top: 14px; }
+.proDetector .comparison h2 { font-size: 20px; }
+.proSvmDiagram { margin: 16px 0; max-width: 54rem; }
+.proSvmDiagram img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; box-sizing: border-box; }
+.proSvmDiagram figcaption { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; color: var(--dim); font-size: 13px; margin-top: 8px; }
+.proSvmDiagram a { color: var(--accent-text); }
+.proDetailBlock { margin-top: 26px; }
+.proDetailBlock h2 { display: flex; align-items: center; gap: 9px; font-size: 20px; font-weight: 550; letter-spacing: -.03em; margin-bottom: 10px; }
+.proDetailBlock .caseEvents { margin-top: 10px; }
+.proFindings > p { padding: 14px 0; }
+.proFindings .sourceEvent { border-top: 1px solid var(--line); }
+.proFindings .sourceEvent > strong { display: block; margin-top: 10px; }
+.proDetailBlock .caseActions { margin: 16px 0 24px; }
+.proWorkspaceContent .pro-empty p { margin: 5px 0; }
+.proWorkspaceContent .pro-empty .proBack { margin: 12px 0 0; }
+.proChatActions { gap: 16px; flex-wrap: wrap; margin: 20px 0 24px; }
+.proChatActions .proBack { margin: 0; }
+.proChatTurns { list-style: none; padding: 0; margin: 0; }
+.proChatTurn { border-top: 1px solid var(--line); padding: 24px 0; overflow-wrap: anywhere; }
+.proChatTurn h2 { font-size: 20px; letter-spacing: -.03em; margin: 12px 0 16px; }
+.proChatTurn h3 { font-size: 14px; font-weight: 600; margin: 0 0 5px; }
+.proChatTurn p { margin: 0 0 12px; }
+.proChatMeta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--dim); font-size: 13px; }
+.proChatMeta strong { color: var(--fg); }
+.proChatAnswer { white-space: pre-wrap; }
+.proChatSources { margin: 12px 0; }
+.proChatSources > summary { color: var(--accent-text); cursor: pointer; font-size: 14px; }
+.proChatTurn .caseOpen { display: inline-flex; margin-top: 8px; }

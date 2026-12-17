@@ -344,7 +344,7 @@ class AssessmentTests(unittest.TestCase):
     def test_impact_plan_accepts_one_fence_and_rejects_untrusted_parameters(self):
         ai = OCIModels(None, "compartment", "us-ashburn-1")
         good = '{"measure":"sign_ins","focus":"overview"}'
-        with patch.object(ai, "_chat") as chat:
+        with patch.object(ai, "chat_json") as chat:
             chat.return_value = "```json\n" + good + "\n```"
             self.assertEqual(ai.plan_impact("How big?", {"merchant_unauthorized"}), ("sign_ins", "overview"))
             for bad in [good + " prose", good.replace("sign_ins", "arbitrary"),

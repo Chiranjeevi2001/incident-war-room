@@ -6,6 +6,7 @@
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && node build.mjs",
     "test": "node --test tests/*.test.cjs",
+    "test:proactive": "node --test browser/proactive.live.cjs",
     "test:session": "node --test browser/session.live.cjs",
     "test:browser": "node --test browser/*.test.cjs"
   },

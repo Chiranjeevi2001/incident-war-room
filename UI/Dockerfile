@@ -3,7 +3,7 @@ WORKDIR /ui
 COPY package*.json ./
 RUN npm ci --no-fund --no-audit
 COPY . .
-RUN npm run build && rm dist/v1.html dist/v1.js dist/v1.css
+RUN npm run build
 
 FROM nginx:alpine
 COPY nginx.conf /etc/nginx/conf.d/default.conf
